@@ -1,8 +1,22 @@
 // ai-sync 확장: 서비스 워커. Worker 주소와 키를 가진 유일한 곳이다(chrome.storage.local, 동기화 안 함, 기록 안 함).
 // 화면 스크립트(content.js)는 여기에 "최신본 줘", "이 블록 저장해"만 요청한다.
 import { fetchLatest, saveBlock, insertTextFor, mergeTextFor } from "./api.js";
+import "./guard.js"; // globalThis.AiSyncGuard (자동 핸드오프 설정·판단)
 
-const CONTENT_FILES = ["block.js", "sites.js", "content.js"];
+const G = globalThis.AiSyncGuard;
+const CONTENT_FILES = ["block.js", "sites.js", "guard.js", "content.js"];
+const SETTING_KEYS = ["autoSave", "warnPct", "limitPct", "limitAction", "detectLimitText", "nextOrder", "checkpoint", "limits"];
+const handoffSettings = async () => G.normalizeSettings(await chrome.storage.local.get(SETTING_KEYS));
+
+// "다음 AI 열기"로 연 탭: 열리면 최신본을 넣는다(2분 안에 열린 것만). 서비스 워커가 쉬어도 남게 session 저장소에 둔다.
+async function takePending(tabId) {
+  if (tabId == null) return false;
+  const k = `pending_${tabId}`;
+  const v = (await chrome.storage.session.get(k))[k];
+  if (v == null) return false;
+  await chrome.storage.session.remove(k);
+  return Date.now() - v < 120000;
+}
 
 // 가능하면 화면 스크립트가 저장소를 직접 못 읽게 한다(키는 background·설정 화면만 다룸).
 try {
@@ -23,14 +37,36 @@ async function handle(msg, sender) {
   switch (msg && msg.type) {
     case "ui": {
       const s = await chrome.storage.local.get(["project", "showButton"]);
-      return { ok: true, project: s.project || "default", showButton: s.showButton !== false };
+      return {
+        ok: true,
+        project: s.project || "default",
+        showButton: s.showButton !== false,
+        settings: await handoffSettings(),
+        pending: await takePending(sender.tab && sender.tab.id),
+      };
     }
     case "latest": {
       const s = await settings();
       const r = await fetchLatest(s);
       if (!r.ok) return r;
       if (msg.merge && r.none) return { ok: false, message: "저장된 최신본이 없어요." };
-      return { ...r, insertText: msg.merge ? mergeTextFor(r) : insertTextFor(r) };
+      return { ...r, insertText: msg.merge ? mergeTextFor(r) : insertTextFor(r, G.settingLine(await handoffSettings())) };
+    }
+    case "askLine": {
+      // 입력창에 넣을 한 줄: '싱크 넘겨' 또는 (Claude처럼 직접 가져오는 곳) '싱크 가져와'
+      const { project = "default" } = await chrome.storage.local.get("project");
+      const p = project && project !== "default" ? ` (프로젝트 ${project})` : "";
+      const line = G.settingLine(await handoffSettings());
+      return { ok: true, text: msg.kind === "pull" ? `싱크 가져와${p}${line ? "\n" + line : ""}` : `싱크 넘겨${p}` };
+    }
+    case "openNext": {
+      if (!sender.tab) return { ok: false, message: "화면에서만 열 수 있어요." };
+      const s = await handoffSettings();
+      const next = G.nextAi(msg.from, s.nextOrder);
+      if (!next) return { ok: false, message: "다음 AI가 없어요. 설정의 순서를 확인하세요." };
+      const tab = await chrome.tabs.create({ url: next.newChat, index: sender.tab.index + 1 });
+      await chrome.storage.session.set({ [`pending_${tab.id}`]: Date.now() });
+      return { ok: true, name: next.name };
     }
     case "save": {
       if (!sender.tab) return { ok: false, message: "화면에서만 저장할 수 있어요." };

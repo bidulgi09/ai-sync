@@ -88,11 +88,13 @@ export async function saveBlock({ url, key, project }, text, { force = false } =
 }
 
 // 입력창에 넣을 글. AI 지침의 "싱크 가져와"와 같은 말로 시작한다.
-export function insertTextFor(latest) {
+// settingLine: 확장 설정에서 체크포인트를 골랐을 때 "ai-sync 설정: 체크포인트=큰단계" 한 줄(지침보다 우선)
+export function insertTextFor(latest, settingLine = "") {
+  const extra = settingLine ? `\n${settingLine}` : "";
   if (latest.none) {
-    return `싱크 가져와\n(프로젝트 ${latest.project}에는 아직 저장된 핸드오프가 없어요. 넘길 때 base: none)`;
+    return `싱크 가져와${extra}\n(프로젝트 ${latest.project}에는 아직 저장된 핸드오프가 없어요. 넘길 때 base: none)`;
   }
-  return `싱크 가져와\n\n${latest.text.trimEnd()}`;
+  return `싱크 가져와${extra}\n\n${latest.text.trimEnd()}`;
 }
 
 export function mergeTextFor(latest) {

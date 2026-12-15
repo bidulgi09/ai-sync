@@ -1,15 +1,15 @@
 {
   "manifest_version": 3,
   "name": "ai-sync",
-  "version": "1.1.0",
-  "description": "ChatGPT·Gemini·GitHub Copilot·Grok 웹에서 ai-sync 최신 핸드오프를 입력창에 넣고, AI가 만든 블록을 저장합니다.",
+  "version": "1.2.0",
+  "description": "ChatGPT·Gemini·GitHub Copilot·Grok·Claude 웹에서 ai-sync 최신 핸드오프를 넣고, 블록을 저장하고, 대화가 길어지면 다음 AI로 넘깁니다.",
   "permissions": ["storage", "activeTab", "scripting"],
   "optional_host_permissions": ["https://*/*"],
   "background": { "service_worker": "background.js", "type": "module" },
   "content_scripts": [
     {
-      "matches": ["https://chatgpt.com/*", "https://gemini.google.com/*", "https://github.com/copilot*", "https://grok.com/*", "https://x.com/i/grok*"],
-      "js": ["block.js", "sites.js", "content.js"],
+      "matches": ["https://claude.ai/*", "https://chatgpt.com/*", "https://gemini.google.com/*", "https://github.com/copilot*", "https://grok.com/*", "https://x.com/i/grok*"],
+      "js": ["block.js", "sites.js", "guard.js", "content.js"],
       "run_at": "document_idle"
     }
   ],

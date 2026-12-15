@@ -54,3 +54,53 @@ $("test").onclick = async () => {
     "ok",
   );
 };
+
+// ---------- 자동 핸드오프 설정 ----------
+const G = globalThis.AiSyncGuard;
+const KEYS = ["autoSave", "warnPct", "limitPct", "limitAction", "detectLimitText", "nextOrder", "checkpoint", "limits"];
+const LIMIT_NAMES = { claude: "Claude", chatgpt: "ChatGPT", gemini: "Gemini", grok: "Grok", copilot: "GitHub Copilot", generic: "그 밖의 사이트" };
+const msg2 = (t, cls = "") => {
+  $("msg2").textContent = t;
+  $("msg2").className = cls;
+};
+
+$("limits").innerHTML = Object.keys(G.DEFAULTS.limits)
+  .map((k) => `<tr><td>${LIMIT_NAMES[k] || k}</td><td><input type="number" id="lim_${k}" min="1000" step="1000"></td></tr>`)
+  .join("");
+
+function fill(s) {
+  $("checkpoint").value = s.checkpoint;
+  $("warnPct").value = s.warnPct;
+  $("limitPct").value = s.limitPct;
+  $("detectLimitText").checked = s.detectLimitText;
+  $("limitAction").value = s.limitAction;
+  $("autoSave").checked = s.autoSave;
+  $("nextOrder").value = s.nextOrder;
+  for (const k of Object.keys(G.DEFAULTS.limits)) $("lim_" + k).value = s.limits[k];
+}
+chrome.storage.local.get(KEYS).then((raw) => fill(G.normalizeSettings(raw)));
+
+$("saveAuto").onclick = async () => {
+  const limits = {};
+  for (const k of Object.keys(G.DEFAULTS.limits)) limits[k] = Number($("lim_" + k).value);
+  const s = G.normalizeSettings({
+    checkpoint: $("checkpoint").value,
+    warnPct: Number($("warnPct").value),
+    limitPct: Number($("limitPct").value),
+    detectLimitText: $("detectLimitText").checked,
+    limitAction: $("limitAction").value,
+    autoSave: $("autoSave").checked,
+    nextOrder: $("nextOrder").value,
+    limits,
+  });
+  await chrome.storage.local.set(s);
+  fill(s); // 이상한 값은 고쳐서 보여 준다
+  msg2(`저장했어요. 경고 ${s.warnPct}%, 한도 ${s.limitPct}%, 한도에서: ${{ warn: "안내만", save: "블록 저장", next: "저장하고 다음 AI 열기" }[s.limitAction]}${s.autoSave ? " (자동 저장)" : ""}. AI 탭을 새로고침하세요.`, "ok");
+};
+
+$("resetAuto").onclick = async () => {
+  const s = G.normalizeSettings({});
+  await chrome.storage.local.set(s);
+  fill(s);
+  msg2("기본값으로 돌렸어요.", "ok");
+};

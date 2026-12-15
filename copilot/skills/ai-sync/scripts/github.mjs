@@ -135,13 +135,14 @@ export function createGithub({ token, repo, branch = "main", userAgent = "ai-syn
       return data.map((d) => ({ path: d.path, type: d.type, size: d.size }));
     },
     // 최신 핸드오프 + 이력 로그를 커밋 하나로 저장한다.
-    async saveHandoff(body) {
+    // chain: 붙여넣은 블록(/paste)일 때만 true. 같은 대화의 체크포인트 이어 저장을 받아 준다(handoff.mjs checkBase).
+    async saveHandoff(body, { chain = false } = {}) {
       const project = sanitizeProject(body.project);
       const md = buildHandoff({ ...body, project });
       const path = handoffPath(project);
       const c = await guardedCommit(
         path,
-        (snap) => checkBase(snap.text, body.base_updated),
+        (snap) => checkBase(snap.text, body.base_updated, chain ? body.source : null),
         { [path]: md, [logPath(project, body.source)]: md },
         `sync: ${body.source} handoff (${project})`,
       );

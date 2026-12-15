@@ -135,7 +135,7 @@ async function handleMcp(req, env) {
       return ok({
         protocolVersion: MCP_VERSIONS.includes(want) ? want : MCP_VERSIONS[0],
         capabilities: { tools: {} },
-        serverInfo: { name: "ai-sync", version: "1.3.0" },
+        serverInfo: { name: "ai-sync", version: "1.4.0" },
         instructions: "Claude·ChatGPT·Gemini·Copilot·Grok 사이 작업 핸드오프 저장소. '싱크 가져와'는 sync_pull, '싱크 넘겨'는 sync_pull 후 합쳐서 sync_push(source는 부르는 AI 자신).",
       });
     }
@@ -168,7 +168,7 @@ function authLevel(req, env) {
 async function handle(req, env) {
   const url = new URL(req.url);
   const p = url.pathname;
-  if (p === "/health") return jsonRes({ ok: true, version: "1.3.0" });
+  if (p === "/health") return jsonRes({ ok: true, version: "1.4.0" });
   if (p === "/" && req.method === "GET") {
     return new Response(PAGE_HTML, {
       headers: { "content-type": "text/html; charset=utf-8", "x-frame-options": "DENY", "referrer-policy": "no-referrer" },
@@ -219,7 +219,7 @@ async function handle(req, env) {
     if (body.base_updated == null && url.searchParams.get("force") !== "1") {
       throw new SyncError(428, "블록에 base가 없습니다. 최신본을 가져와 합친 블록이면 'base 없이 저장'을 체크하세요");
     }
-    return jsonRes(await gh.saveHandoff(body));
+    return jsonRes(await gh.saveHandoff(body, { chain: true }));
   }
 
   if (isRead && p === "/items") {

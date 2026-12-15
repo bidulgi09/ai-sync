@@ -128,8 +128,11 @@ function buildHandoff(body, date = new Date()) {
     `source: ${body.source}`,
     `project: ${sanitizeProject(body.project)}`,
     `updated: ${date.toISOString()}`,
-    "---",
   ];
+  // prev: 이 저장이 바탕으로 삼은 updated(체크포인트 이어 저장 판단용). 받는 AI는 updated만 쓴다.
+  const prev = body.base_updated == null ? "" : String(body.base_updated).trim();
+  if (prev && /^[\w:.\-]+$/.test(prev)) lines.push(`prev: ${prev}`);
+  lines.push("---");
   for (const [key, title] of SECTIONS) {
     const v = body[key];
     if (Array.isArray(v)) {
@@ -155,13 +158,18 @@ function parseUpdated(md) {
 // 덮어쓰기 보호: 보내는 쪽이 마지막으로 읽은 핸드오프의 updated(base_updated)가
 // 지금 저장된 것과 다르면 그 사이 다른 AI가 새로 저장한 것이다. 먼저 가져와 합친 뒤 다시 보내야 한다.
 // base_updated가 "none"이면 "기존 핸드오프가 없다고 알고 있음"을 뜻한다.
-function checkBase(currentMd, baseUpdated) {
+// 예외(체크포인트 이어 저장): 같은 대화가 미리 저장을 여러 번 하면, 붙여넣기 AI는 새 updated를 모르니
+// 처음 가져온 값을 계속 base로 쓴다. 지금 저장본이 같은 source가 같은 base로 만든 것(prev가 같음)이면 받아 준다.
+// chainSource는 붙여넣은 블록(/paste)에만 넘긴다. 도구로 저장하는 AI는 새 updated를 받으니 예외가 필요 없다.
+const headOf = (md, key) => new RegExp(`^${key}: (.+)$`, "m").exec(md || "")?.[1]?.trim() ?? null;
+
+function checkBase(currentMd, baseUpdated, chainSource = null) {
   if (baseUpdated == null || baseUpdated === "") return;
   const current = currentMd ? parseUpdated(currentMd) : null;
   const expected = baseUpdated === "none" ? null : baseUpdated;
-  if (current !== expected) {
-    throw new SyncError(409, `그 사이 새 핸드오프가 저장됐습니다(updated: ${current || "없음"}). 먼저 가져와 내용을 합친 뒤 다시 저장하세요`);
-  }
+  if (current === expected) return;
+  if (chainSource && headOf(currentMd, "source") === chainSource && headOf(currentMd, "prev") === String(baseUpdated)) return;
+  throw new SyncError(409, `그 사이 새 핸드오프가 저장됐습니다(updated: ${current || "없음"}). 먼저 가져와 내용을 합친 뒤 다시 저장하세요`);
 }
 
 // ---- 붙여넣은 블록 읽기 ----
@@ -336,13 +344,14 @@ function createGithub({ token, repo, branch = "main", userAgent = "ai-sync", fet
       return data.map((d) => ({ path: d.path, type: d.type, size: d.size }));
     },
     // 최신 핸드오프 + 이력 로그를 커밋 하나로 저장한다.
-    async saveHandoff(body) {
+    // chain: 붙여넣은 블록(/paste)일 때만 true. 같은 대화의 체크포인트 이어 저장을 받아 준다(handoff.mjs checkBase).
+    async saveHandoff(body, { chain = false } = {}) {
       const project = sanitizeProject(body.project);
       const md = buildHandoff({ ...body, project });
       const path = handoffPath(project);
       const c = await guardedCommit(
         path,
-        (snap) => checkBase(snap.text, body.base_updated),
+        (snap) => checkBase(snap.text, body.base_updated, chain ? body.source : null),
         { [path]: md, [logPath(project, body.source)]: md },
         `sync: ${body.source} handoff (${project})`,
       );
@@ -558,7 +567,7 @@ async function handleMcp(req, env) {
       return ok({
         protocolVersion: MCP_VERSIONS.includes(want) ? want : MCP_VERSIONS[0],
         capabilities: { tools: {} },
-        serverInfo: { name: "ai-sync", version: "1.3.0" },
+        serverInfo: { name: "ai-sync", version: "1.4.0" },
         instructions: "Claude·ChatGPT·Gemini·Copilot·Grok 사이 작업 핸드오프 저장소. '싱크 가져와'는 sync_pull, '싱크 넘겨'는 sync_pull 후 합쳐서 sync_push(source는 부르는 AI 자신).",
       });
     }
@@ -591,7 +600,7 @@ function authLevel(req, env) {
 async function handle(req, env) {
   const url = new URL(req.url);
   const p = url.pathname;
-  if (p === "/health") return jsonRes({ ok: true, version: "1.3.0" });
+  if (p === "/health") return jsonRes({ ok: true, version: "1.4.0" });
   if (p === "/" && req.method === "GET") {
     return new Response(PAGE_HTML, {
       headers: { "content-type": "text/html; charset=utf-8", "x-frame-options": "DENY", "referrer-policy": "no-referrer" },
@@ -642,7 +651,7 @@ async function handle(req, env) {
     if (body.base_updated == null && url.searchParams.get("force") !== "1") {
       throw new SyncError(428, "블록에 base가 없습니다. 최신본을 가져와 합친 블록이면 'base 없이 저장'을 체크하세요");
     }
-    return jsonRes(await gh.saveHandoff(body));
+    return jsonRes(await gh.saveHandoff(body, { chain: true }));
   }
 
   if (isRead && p === "/items") {

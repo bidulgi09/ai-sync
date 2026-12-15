@@ -124,8 +124,11 @@ export function buildHandoff(body, date = new Date()) {
     `source: ${body.source}`,
     `project: ${sanitizeProject(body.project)}`,
     `updated: ${date.toISOString()}`,
-    "---",
   ];
+  // prev: 이 저장이 바탕으로 삼은 updated(체크포인트 이어 저장 판단용). 받는 AI는 updated만 쓴다.
+  const prev = body.base_updated == null ? "" : String(body.base_updated).trim();
+  if (prev && /^[\w:.\-]+$/.test(prev)) lines.push(`prev: ${prev}`);
+  lines.push("---");
   for (const [key, title] of SECTIONS) {
     const v = body[key];
     if (Array.isArray(v)) {
@@ -151,13 +154,18 @@ export function parseUpdated(md) {
 // 덮어쓰기 보호: 보내는 쪽이 마지막으로 읽은 핸드오프의 updated(base_updated)가
 // 지금 저장된 것과 다르면 그 사이 다른 AI가 새로 저장한 것이다. 먼저 가져와 합친 뒤 다시 보내야 한다.
 // base_updated가 "none"이면 "기존 핸드오프가 없다고 알고 있음"을 뜻한다.
-export function checkBase(currentMd, baseUpdated) {
+// 예외(체크포인트 이어 저장): 같은 대화가 미리 저장을 여러 번 하면, 붙여넣기 AI는 새 updated를 모르니
+// 처음 가져온 값을 계속 base로 쓴다. 지금 저장본이 같은 source가 같은 base로 만든 것(prev가 같음)이면 받아 준다.
+// chainSource는 붙여넣은 블록(/paste)에만 넘긴다. 도구로 저장하는 AI는 새 updated를 받으니 예외가 필요 없다.
+const headOf = (md, key) => new RegExp(`^${key}: (.+)$`, "m").exec(md || "")?.[1]?.trim() ?? null;
+
+export function checkBase(currentMd, baseUpdated, chainSource = null) {
   if (baseUpdated == null || baseUpdated === "") return;
   const current = currentMd ? parseUpdated(currentMd) : null;
   const expected = baseUpdated === "none" ? null : baseUpdated;
-  if (current !== expected) {
-    throw new SyncError(409, `그 사이 새 핸드오프가 저장됐습니다(updated: ${current || "없음"}). 먼저 가져와 내용을 합친 뒤 다시 저장하세요`);
-  }
+  if (current === expected) return;
+  if (chainSource && headOf(currentMd, "source") === chainSource && headOf(currentMd, "prev") === String(baseUpdated)) return;
+  throw new SyncError(409, `그 사이 새 핸드오프가 저장됐습니다(updated: ${current || "없음"}). 먼저 가져와 내용을 합친 뒤 다시 저장하세요`);
 }
 
 // ---- 붙여넣은 블록 읽기 ----

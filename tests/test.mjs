@@ -230,6 +230,16 @@ for (const [label, impl] of [["원본", workerSrc], ["묶음", workerBundle]]) {
     assert.equal(r.status, 200, JSON.stringify(r.data));
     assert.match((await call("GET", "/latest?project=p1&format=md")).data, /source: gemini\n[\s\S]*## 상태\n붙여넣기/);
     assert.equal((await call("POST", "/paste", good, "r", true)).status, 403);
+    // 같은 대화의 체크포인트: 붙여넣기 AI는 새 updated를 모르니 처음 base를 다시 쓴다. 같은 AI가 그 base로 바로 앞에 저장했으면 받아 준다.
+    const cp2 = good.replace("붙여넣기", "체크포인트 2");
+    const latest1 = (await call("GET", "/latest?project=p1&format=md")).data;
+    assert.match(latest1, new RegExp(`^prev: ${parseUpdated(cur)}$`, "m"), "저장본에 바탕(prev)이 남는다");
+    const r2 = await call("POST", "/paste", cp2, "k", true);
+    assert.equal(r2.status, 200, JSON.stringify(r2.data));
+    assert.match((await call("GET", "/latest?project=p1&format=md")).data, /체크포인트 2/);
+    assert.equal((await call("POST", "/paste", cp2.replace("source: gemini", "source: gpt"), "k", true)).status, 409, "다른 AI는 여전히 막힘");
+    const viaTool = await call("POST", "/handoff", { source: "gemini", project: "p1", summary: "x", base_updated: parseUpdated(cur) });
+    assert.equal(viaTool.status, 409, "도구 저장(/handoff)은 새 updated를 받으니 예외 없음");
   });
 
   await t(`Worker(${label}): 묶어 내보내기(/export)`, async () => {
@@ -368,8 +378,8 @@ await t("스킬 폴더 스크립트가 혼자 실행된다(local)", () => {
 // ---------- 크롬 확장(extension/) ----------
 const extDir = new URL("../extension/", import.meta.url);
 const extCtx = vm.createContext({});
-for (const f of ["block.js", "sites.js"]) vm.runInContext(readFileSync(new URL(f, extDir), "utf8"), extCtx);
-const { AiSyncBlock, AiSyncSites } = extCtx;
+for (const f of ["block.js", "sites.js", "guard.js"]) vm.runInContext(readFileSync(new URL(f, extDir), "utf8"), extCtx);
+const { AiSyncBlock, AiSyncSites, AiSyncGuard: G } = extCtx;
 
 await t("확장: manifest와 파일", () => {
   const m = JSON.parse(readFileSync(new URL("manifest.json", extDir), "utf8"));
@@ -379,6 +389,123 @@ await t("확장: manifest와 파일", () => {
   const refs = [m.background.service_worker, m.options_page, m.action.default_popup, ...m.content_scripts.flatMap((c) => c.js), ...Object.values(m.icons)];
   for (const f of refs) assert.ok(existsSync(new URL(f, extDir)), f);
   for (const f of ["popup.js", "options.js", "api.js"]) assert.ok(existsSync(new URL(f, extDir)), f);
+  assert.deepEqual(m.content_scripts[0].js, ["block.js", "sites.js", "guard.js", "content.js"]);
+  assert.ok(m.content_scripts[0].matches.includes("https://claude.ai/*"));
+  assert.ok([...m.description].length <= 132, "크롬 설명은 132자까지");
+  const bg = readFileSync(new URL("background.js", extDir), "utf8");
+  assert.match(bg, /CONTENT_FILES = \["block.js", "sites.js", "guard.js", "content.js"\]/, "팝업·단축키로 넣는 파일도 같다");
+  const opt = readFileSync(new URL("options.html", extDir), "utf8");
+  assert.ok(opt.indexOf('src="guard.js"') < opt.indexOf('src="options.js"'), "설정 화면은 guard.js를 먼저 읽는다");
+  for (const id of ["checkpoint", "warnPct", "limitPct", "detectLimitText", "limitAction", "autoSave", "nextOrder", "limits", "saveAuto"]) assert.match(opt, new RegExp(`id="${id}"`), id);
+});
+
+await t("자동 핸드오프: 설정 정리", () => {
+  const d = G.normalizeSettings(undefined);
+  assert.equal(d.autoSave, false, "기본은 저장 전에 묻기");
+  assert.equal(d.limitAction, "save");
+  assert.equal(d.checkpoint, "");
+  assert.equal(d.nextOrder, "claude, chatgpt, gemini, grok, copilot");
+  const s = G.normalizeSettings({ warnPct: 95, limitPct: 50, limitAction: "explode", checkpoint: "매단계", autoSave: "yes", limits: { chatgpt: "128000", gemini: -5 } });
+  assert.equal(s.warnPct, 95);
+  assert.equal(s.limitPct, 95, "한도 지점은 경고 지점보다 앞설 수 없다");
+  assert.equal(s.limitAction, "save");
+  assert.equal(s.checkpoint, "매단계");
+  assert.equal(s.autoSave, false, "true일 때만 자동 저장");
+  assert.equal(s.limits.chatgpt, 128000);
+  assert.equal(s.limits.gemini, G.DEFAULTS.limits.gemini, "이상한 값은 기본값");
+  assert.equal(G.settingLine(s), "ai-sync 설정: 체크포인트=매단계");
+  assert.equal(G.settingLine(d), "");
+  assert.match(ext.insertTextFor({ none: false, text: "---\nsource: gpt\n" }, G.settingLine(s)), /^싱크 가져와\nai-sync 설정: 체크포인트=매단계\n\n---/);
+});
+
+await t("자동 핸드오프: 다음 AI 순서", () => {
+  assert.deepEqual([...G.parseOrder("지피티 > 제미나이, claude")], ["chatgpt", "gemini", "claude", "grok", "copilot"]);
+  assert.equal(G.nextAi("chatgpt", "chatgpt, gemini").id, "gemini", "지금 AI는 건너뛴다");
+  assert.equal(G.nextAi("gemini", "").id, "claude");
+  assert.equal(G.nextAi("claude", "").id, "chatgpt");
+  assert.equal(G.nextAi("grok-x", "grok, copilot").id, "copilot", "X 안의 Grok도 Grok으로 본다");
+  for (const a of G.AIS) assert.ok(a.newChat.startsWith("https://"), a.id);
+});
+
+await t("자동 핸드오프: 토큰 어림과 단계", () => {
+  // 이 레포의 긴 핸드오프는 o200k로 1,620토큰이었다(docs 토큰 측정). 어림이 ±15% 안이어야 한다.
+  const md = buildHandoff(JSON.parse(readFileSync(new URL("./long-example.json", import.meta.url), "utf8")), new Date("2026-12-15T09:00:00Z"));
+  const est = G.estimateTokens(md);
+  assert.ok(Math.abs(est - 1620) / 1620 < 0.15, `어림 ${est}`);
+  assert.equal(G.estimateTokens(""), 0);
+  assert.equal(G.estimateTokens("가나다"), 3);
+  const s = G.normalizeSettings({ limits: { chatgpt: 10000 } });
+  assert.equal(G.stageOf(6000, "chatgpt", s).stage, "ok");
+  assert.equal(G.stageOf(7000, "chatgpt", s).stage, "warn");
+  assert.equal(G.stageOf(9000, "chatgpt", s).stage, "limit");
+  assert.equal(G.stageOf(9000, "chatgpt", s).pct, 90);
+  assert.equal(G.stageOf(1000, "example", s).limit, G.DEFAULTS.limits.generic);
+});
+
+await t("자동 핸드오프: 한도 문구 찾기", () => {
+  const pats = (id) => AiSyncSites.limitPatterns(AiSyncSites.SITES.find((x) => x.id === id));
+  for (const [id, text] of [
+    ["chatgpt", "You've reached the maximum length for this conversation, but you can keep talking by starting a new chat."],
+    ["chatgpt", "You’ve hit your limit for GPT-5. Responses will use another model until it resets."],
+    ["gemini", "You've reached your limit for today. Try again tomorrow."],
+    ["claude", "You are out of free messages until 3 PM"],
+    ["claude", "Claude hit the maximum length for this conversation."],
+    ["copilot", "You have used all your premium requests for this month."],
+    ["grok", "You've reached your message limit. Limit resets in 2 hours."],
+    ["chatgpt", "사용량 한도에 도달했습니다. 나중에 다시 시도하세요."],
+  ])
+    assert.ok(G.matchLimitText(text, pats(id)), `${id}: ${text}`);
+  for (const [id, text] of [
+    ["copilot", "Claude Sonnet 4.5 · 1x premium requests"],
+    ["chatgpt", "새 채팅"],
+    ["chatgpt", "You've reached the limit ".repeat(30)],
+  ])
+    assert.equal(G.matchLimitText(text, pats(id)), null, `${id}: ${text.slice(0, 40)}`);
+  for (const site of AiSyncSites.SITES) {
+    assert.ok(Array.isArray(site.thread) && site.thread.length, `${site.id} thread`);
+    assert.ok(Array.isArray(site.limit), `${site.id} limit`);
+  }
+  assert.equal(AiSyncSites.detect(new URL("https://claude.ai/chat/1")).id, "claude");
+  assert.equal(AiSyncSites.detect(new URL("https://claude.ai/chat/1")).tool, true);
+});
+
+await t("자동 핸드오프: 한도에서 할 일", () => {
+  const plan = (o, s = {}) => [...G.planAtLimit({ settings: G.normalizeSettings(s), ...o }).steps];
+  // 기본(블록 저장, 묻기): 블록이 있으면 저장 버튼, 없으면 '싱크 넘겨'를 넣는다
+  assert.deepEqual(plan({ trigger: "estimate", hasBlock: true }), ["confirmSave"]);
+  assert.deepEqual(plan({ trigger: "estimate", hasBlock: false }), ["askHandoff"]);
+  assert.equal(G.planAtLimit({ trigger: "estimate", hasBlock: false, settings: G.normalizeSettings({}) }).then, "save");
+  // 자동 저장 + 다음 AI
+  assert.deepEqual(plan({ trigger: "text", hasBlock: true }, { autoSave: true, limitAction: "next" }), ["save", "openNext"]);
+  assert.deepEqual(plan({ trigger: "text", hasBlock: true }, { limitAction: "next" }), ["confirmSave", "offerNext"]);
+  // 한도 문구가 떴고 새 블록이 없으면 보낼 수 없으니 마지막 저장본으로 다음 AI
+  assert.deepEqual(plan({ trigger: "text", hasBlock: false }), ["notice", "offerNext"]);
+  assert.deepEqual(plan({ trigger: "text", hasBlock: false }, { autoSave: true, limitAction: "next" }), ["notice", "openNext"]);
+  // 안내만
+  assert.deepEqual(plan({ trigger: "estimate", hasBlock: true }, { limitAction: "warn", autoSave: true }), ["notice", "offerSave"]);
+  // Claude처럼 직접 저장하는 곳은 블록 대신 '싱크 넘겨'
+  assert.deepEqual(plan({ trigger: "estimate", hasBlock: true, toolSite: true }, { autoSave: true }), ["askHandoff"]);
+});
+
+await t("AI 지침: 체크포인트 줄", () => {
+  const files = [
+    "claude/skills/ai-sync/SKILL.md",
+    "gpt/instructions.md",
+    "gpt/paste-instructions.md",
+    "gemini/skills/ai-sync/SKILL.md",
+    "gemini/app-skill/ai-sync/SKILL.md",
+    "copilot/skills/ai-sync/SKILL.md",
+    "copilot/web-instructions.md",
+    "grok/instructions.md",
+  ];
+  for (const f of files) {
+    const txt = readFileSync(new URL(`../${f}`, import.meta.url), "utf8");
+    assert.equal(txt.match(/^체크포인트: (매단계|큰단계|한도근처|끔)$/gm)?.length, 1, `${f}: 고칠 줄 하나`);
+    assert.match(txt, /ai-sync 설정: 체크포인트=/, `${f}: 확장이 넣는 설정 줄을 따른다`);
+    assert.match(txt, /길어진 신호/, f);
+  }
+  const gpt = readFileSync(new URL("../gpt/paste-instructions.md", import.meta.url), "utf8");
+  assert.ok([...gpt].length < 1500, "ChatGPT 맞춤 설정 칸(1,500자)에 들어간다");
 });
 
 await t("확장: 화면 글에서 넘기기 블록 찾기", () => {
@@ -417,7 +544,7 @@ await t("확장: Worker와 주고받기(가져오기·저장·충돌)", async ()
   assert.equal(ext.normalizeUrl("ai-sync.me.workers.dev/x"), "https://ai-sync.me.workers.dev");
   assert.throws(() => ext.normalizeUrl("http://ai-sync.me.workers.dev"), /https/);
   const s = { url: W, key: "k", project: "extp" };
-  assert.deepEqual(await ext.checkHealth(s), { ok: true, version: "1.3.0" });
+  assert.deepEqual(await ext.checkHealth(s), { ok: true, version: "1.4.0" });
   const none = await ext.fetchLatest(s);
   assert.equal(none.none, true);
   assert.match(ext.insertTextFor(none), /base: none/);
@@ -428,7 +555,8 @@ await t("확장: Worker와 주고받기(가져오기·저장·충돌)", async ()
   assert.equal(l.updated, saved.updated);
   assert.match(l.text, /project: extp/, "블록이 default면 설정의 프로젝트로");
   assert.match(ext.insertTextFor(l), /^싱크 가져와\n\n---\nsource: gemini/);
-  assert.equal((await ext.saveBlock(s, blk("base: none\n"))).code, "conflict");
+  assert.equal((await ext.saveBlock(s, blk("base: none\n").replace("source: gemini", "source: gpt"))).code, "conflict");
+  assert.equal((await ext.saveBlock(s, blk("base: none\n").replace("확장 저장", "체크포인트 2"))).ok, true, "같은 대화(같은 AI·같은 base)의 체크포인트는 저장");
   assert.equal((await ext.saveBlock(s, blk(""))).code, "nobase");
   assert.equal((await ext.saveBlock(s, blk(""), { force: true })).ok, true);
   assert.equal((await ext.saveBlock({ ...s, key: "bad" }, blk(""))).code, "auth");
