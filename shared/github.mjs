@@ -1,0 +1,178 @@
+// GitHub 저장소 읽기/쓰기. 서버(worker.js)와 명령줄 도구(sync.mjs)가 같이 쓴다.
+// 읽기는 REST contents API, 쓰기는 GraphQL createCommitOnBranch로 "커밋 하나"에 묶는다.
+//   핸드오프 저장 = 조회 2번(브랜치 머리, 그 커밋의 현재 핸드오프) + 커밋 1번 → 커밋 1개(최신본 + 이력 로그)
+//   그 사이 브랜치가 움직이면(expectedHeadOid 불일치) 다시 조회해서 최대 3번 시도한다.
+// 스킬 폴더 안의 scripts/github.mjs는 이 파일의 복사본이다.
+
+import {
+  ROOT,
+  SyncError,
+  stripPath,
+  normalizePath,
+  sanitizeProject,
+  handoffPath,
+  logPath,
+  buildHandoff,
+  parseUpdated,
+  checkBase,
+  assertNoSecret,
+} from "./handoff.mjs";
+
+const MAX_FILE = 500_000;
+const RETRIES = 3;
+
+function toB64(str) {
+  const bytes = new TextEncoder().encode(str);
+  let bin = "";
+  for (let i = 0; i < bytes.length; i += 0x8000) bin += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+  return btoa(bin);
+}
+
+function fromB64(b64) {
+  const bin = atob(b64.replace(/\n/g, ""));
+  return new TextDecoder().decode(Uint8Array.from(bin, (c) => c.charCodeAt(0)));
+}
+
+// Commit.file(path)는 파일이 없으면 null 대신 "Could not resolve file for path" 오류를 낸다(첫 저장에서 실패).
+// 그래서 브랜치 머리 oid로 object(expression:"<oid>:<path>")를 따로 읽는다. 없으면 null이다.
+const HEAD = `query($owner:String!,$name:String!,$ref:String!){
+repository(owner:$owner,name:$name){ref(qualifiedName:$ref){target{oid}}}}`;
+const BLOB = `query($owner:String!,$name:String!,$expr:String!){
+repository(owner:$owner,name:$name){object(expression:$expr){...on Blob{text isTruncated isBinary}}}}`;
+
+const COMMIT = `mutation($input:CreateCommitOnBranchInput!){createCommitOnBranch(input:$input){commit{oid url}}}`;
+
+export function createGithub({ token, repo, branch = "main", userAgent = "ai-sync", fetchImpl }) {
+  if (!token) throw new SyncError(500, "GitHub 토큰이 설정되지 않았습니다");
+  if (!/^[\w.-]+\/[\w.-]+$/.test(repo || "")) throw new SyncError(500, "레포 이름은 owner/repo 형식이어야 합니다");
+  const doFetch = fetchImpl || ((...a) => fetch(...a));
+  const [owner, name] = repo.split("/");
+  const headers = {
+    authorization: `Bearer ${token}`,
+    accept: "application/vnd.github+json",
+    "user-agent": userAgent,
+    "x-github-api-version": "2022-11-28",
+  };
+  const contentsUrl = (path) =>
+    `https://api.github.com/repos/${owner}/${name}/contents/${path.split("/").map(encodeURIComponent).join("/")}?ref=${encodeURIComponent(branch)}`;
+
+  async function rest(path) {
+    const res = await doFetch(contentsUrl(path), { headers });
+    if (res.status === 404) return null;
+    if (res.status === 401 || res.status === 403) throw new SyncError(502, `GitHub 권한 오류 ${res.status}(토큰·레포 확인)`);
+    if (!res.ok) throw new SyncError(502, `GitHub 오류 ${res.status}`);
+    return res.json();
+  }
+
+  async function graphql(query, variables) {
+    const res = await doFetch("https://api.github.com/graphql", {
+      method: "POST",
+      headers: { ...headers, "content-type": "application/json" },
+      body: JSON.stringify({ query, variables }),
+    });
+    if (res.status === 401 || res.status === 403) throw new SyncError(502, `GitHub 권한 오류 ${res.status}(토큰·레포 확인)`);
+    if (!res.ok) throw new SyncError(502, `GitHub 오류 ${res.status}`);
+    const data = await res.json();
+    if (data.errors?.length) {
+      const msg = data.errors.map((e) => e.message).join("; ");
+      const e = new SyncError(502, `GitHub 오류: ${msg}`);
+      e.stale = data.errors.some((x) => x.type === "STALE_DATA" || /expected branch to point|expectedHeadOid/i.test(x.message || ""));
+      throw e;
+    }
+    return data.data;
+  }
+
+  // 브랜치 머리와 path 파일을 한 번에 읽는다(같은 커밋 기준이라 서로 어긋나지 않는다).
+  // 브랜치 머리 oid를 먼저 읽고, 그 커밋 기준으로 path 파일을 읽는다(같은 커밋이라 서로 어긋나지 않는다).
+  async function snapshot(path) {
+    const d = await graphql(HEAD, { owner, name, ref: `refs/heads/${branch}` });
+    const head = d.repository?.ref?.target?.oid;
+    if (!head) throw new SyncError(502, `브랜치 ${branch}가 없습니다. 레포를 README와 함께 만들어 두세요`);
+    const b = await graphql(BLOB, { owner, name, expr: `${head}:${path}` });
+    const f = b.repository?.object;
+    if (f && (f.isBinary || f.isTruncated)) throw new SyncError(400, "텍스트로 읽을 수 없는 파일입니다");
+    return { head, exists: !!f, text: f ? f.text ?? "" : null };
+  }
+
+  async function commit(files, headline, head) {
+    const d = await graphql(COMMIT, {
+      input: {
+        branch: { repositoryNameWithOwner: repo, branchName: branch },
+        message: { headline },
+        expectedHeadOid: head,
+        fileChanges: { additions: Object.entries(files).map(([path, c]) => ({ path, contents: toB64(c) })) },
+      },
+    });
+    return d.createCommitOnBranch.commit;
+  }
+
+  // snapshot → check → commit. 브랜치가 그 사이 움직였으면 다시 시도.
+  async function guardedCommit(path, check, files, headline) {
+    for (let i = 0; i < RETRIES; i++) {
+      const snap = await snapshot(path);
+      check(snap);
+      try {
+        return await commit(files, headline, snap.head);
+      } catch (e) {
+        if (!e.stale) throw e;
+      }
+    }
+    throw new SyncError(409, "저장소가 계속 바뀌는 중입니다. 잠시 뒤 다시 시도하세요");
+  }
+
+  return {
+    name: "github",
+    async read(path) {
+      const data = await rest(path);
+      if (!data) return null;
+      if (Array.isArray(data)) throw new SyncError(400, "디렉터리입니다. 목록 기능을 쓰세요");
+      return { path: data.path, content: fromB64(data.content || "") };
+    },
+    async list(dir) {
+      const data = await rest(dir);
+      if (!data) return [];
+      if (!Array.isArray(data)) return [{ path: data.path, type: "file", size: data.size }];
+      return data.map((d) => ({ path: d.path, type: d.type, size: d.size }));
+    },
+    // 최신 핸드오프 + 이력 로그를 커밋 하나로 저장한다.
+    async saveHandoff(body) {
+      const project = sanitizeProject(body.project);
+      const md = buildHandoff({ ...body, project });
+      const path = handoffPath(project);
+      const c = await guardedCommit(
+        path,
+        (snap) => checkBase(snap.text, body.base_updated),
+        { [path]: md, [logPath(project, body.source)]: md },
+        `sync: ${body.source} handoff (${project})`,
+      );
+      return { ok: true, path, commit: c.oid, updated: parseUpdated(md) };
+    },
+    // 파일 저장. 이미 있으면 overwrite가 true일 때만.
+    async putFile(rawPath, content, { overwrite = false, message } = {}) {
+      if (typeof content !== "string") throw new SyncError(400, "content가 필요합니다");
+      if (content.length > MAX_FILE) throw new SyncError(413, "내용이 너무 큽니다 (500KB 제한)");
+      const path = normalizePath(rawPath);
+      if (path.startsWith(ROOT + "handoff/") || path.startsWith(ROOT + "log/")) {
+        throw new SyncError(400, "handoff/와 log/는 핸드오프 저장으로만 씁니다");
+      }
+      assertNoSecret(content);
+      let created = true;
+      const c = await guardedCommit(
+        path,
+        (snap) => {
+          created = !snap.exists;
+          if (snap.exists && !overwrite) {
+            throw new SyncError(409, "이미 있는 파일입니다. 사용자에게 덮어쓸지 확인한 뒤 overwrite로 다시 보내세요");
+          }
+        },
+        { [path]: content },
+        message || `sync: file ${path}`,
+      );
+      return { ok: true, path, commit: c.oid, created };
+    },
+    async listUnder(prefix) {
+      const rel = stripPath(prefix || "");
+      return this.list(rel ? normalizePath(rel) : ROOT.replace(/\/$/, ""));
+    },
+  };
+}

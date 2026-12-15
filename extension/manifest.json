@@ -1,0 +1,27 @@
+{
+  "manifest_version": 3,
+  "name": "ai-sync",
+  "version": "1.0.0",
+  "description": "ChatGPT·Gemini·GitHub Copilot 웹에서 ai-sync 최신 핸드오프를 입력창에 넣고, AI가 만든 블록을 저장합니다.",
+  "permissions": ["storage", "activeTab", "scripting"],
+  "optional_host_permissions": ["https://*/*"],
+  "background": { "service_worker": "background.js", "type": "module" },
+  "content_scripts": [
+    {
+      "matches": ["https://chatgpt.com/*", "https://gemini.google.com/*", "https://github.com/copilot*"],
+      "js": ["block.js", "sites.js", "content.js"],
+      "run_at": "document_idle"
+    }
+  ],
+  "action": {
+    "default_popup": "popup.html",
+    "default_title": "ai-sync",
+    "default_icon": { "16": "icons/16.png", "48": "icons/48.png", "128": "icons/128.png" }
+  },
+  "options_page": "options.html",
+  "commands": {
+    "insert-latest": { "suggested_key": { "default": "Alt+Shift+I" }, "description": "최신 핸드오프를 입력창에 넣기" },
+    "save-block": { "suggested_key": { "default": "Alt+Shift+S" }, "description": "AI가 만든 블록 저장하기" }
+  },
+  "icons": { "16": "icons/16.png", "48": "icons/48.png", "128": "icons/128.png" }
+}

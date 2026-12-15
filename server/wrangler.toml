@@ -1,0 +1,11 @@
+name = "ai-sync"
+main = "worker.js"
+compatibility_date = "2024-11-01"
+
+[vars]
+GITHUB_REPO = "OWNER/REPO"   # 동기화용 레포 (비공개 권장)
+GITHUB_BRANCH = "main"
+
+# 시크릿은 아래 명령으로 등록:
+#   npx wrangler secret put SYNC_API_KEY
+#   npx wrangler secret put GITHUB_TOKEN

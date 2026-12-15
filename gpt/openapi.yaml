@@ -1,0 +1,140 @@
+openapi: 3.1.0
+info:
+  title: AI Sync API
+  description: Claude, ChatGPT, Gemini, GitHub Copilot이 작업 상태를 주고받는 동기화 API
+  version: 1.1.0
+servers:
+  - url: https://ai-sync.YOUR-SUBDOMAIN.workers.dev
+security:
+  - bearerAuth: []
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+paths:
+  /latest:
+    get:
+      operationId: getLatestHandoff
+      summary: 프로젝트의 최신 핸드오프(작업 상태 요약)를 가져온다
+      parameters:
+        - name: project
+          in: query
+          required: false
+          schema: { type: string, default: default }
+      responses:
+        "200":
+          description: 최신 핸드오프
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  found: { type: boolean }
+                  path: { type: string }
+                  content: { type: string }
+  /handoff:
+    post:
+      operationId: pushHandoff
+      summary: 현재 작업 상태를 핸드오프로 저장해 다른 AI가 이어받게 한다
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [source, summary]
+              properties:
+                source: { type: string, enum: [gpt, gemini], description: "보통 gpt. Gemini 앱에서 붙여넣은 핸드오프 블록을 저장할 때만 gemini" }
+                project: { type: string }
+                base_updated: { type: string, description: "마지막으로 읽은 핸드오프의 updated 값. 없었으면 none. 다르면 409" }
+                summary: { type: string, description: 지금 어디까지 왔는지 1~3줄 }
+                decisions: { type: array, items: { type: string } }
+                next_steps: { type: array, items: { type: string } }
+                open_questions: { type: array, items: { type: string } }
+                files: { type: array, items: { type: string }, description: "files/ 아래 저장한 파일. '경로: 한 줄 설명'" }
+                prefs: { type: array, items: { type: string }, description: 사용자가 직접 말한 선호·규칙 }
+                refs: { type: array, items: { type: string }, description: 확인한 출처 URL·문서 }
+                context: { type: string, description: 이어받는 쪽이 알아야 할 그 밖의 사실 }
+      responses:
+        "200":
+          description: 저장됨
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ok: { type: boolean }
+                  commit: { type: string }
+                  updated: { type: string }
+        "409":
+          description: 그 사이 다른 AI가 새 핸드오프를 저장함. 다시 가져와 합친 뒤 재시도
+  /items:
+    get:
+      operationId: listItems
+      summary: 공유 저장소의 파일 목록
+      parameters:
+        - name: prefix
+          in: query
+          required: false
+          schema: { type: string }
+      responses:
+        "200":
+          description: 목록
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  items:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        path: { type: string }
+                        type: { type: string }
+                        size: { type: integer }
+  /item:
+    get:
+      operationId: readItem
+      summary: 공유 저장소의 파일 하나를 읽는다
+      parameters:
+        - name: path
+          in: query
+          required: true
+          schema: { type: string }
+      responses:
+        "200":
+          description: 파일 내용
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  path: { type: string }
+                  content: { type: string }
+    put:
+      operationId: writeItem
+      summary: 공유 저장소에 파일을 쓴다 (코드, 문서, 메모 등). 이미 있으면 overwrite=true 필요
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [path, content]
+              properties:
+                path: { type: string, description: "예: files/auth/login.py" }
+                content: { type: string }
+                message: { type: string }
+                overwrite: { type: boolean, description: "이미 있는 파일을 덮어쓸 때만 true(사용자 확인 후)" }
+      responses:
+        "200":
+          description: 저장됨
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ok: { type: boolean }
+                  commit: { type: string }

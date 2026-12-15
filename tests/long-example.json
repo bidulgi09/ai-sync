@@ -1,0 +1,62 @@
+{
+  "source": "claude",
+  "project": "ai-sync",
+  "summary": "Worker 저장을 GraphQL createCommitOnBranch로 바꿔 핸드오프 1번 저장 = GitHub 호출 2번, 커밋 1개. 테스트 25개 통과. 웹 페이지(/)와 붙여넣기 저장(/paste), Claude 커넥터(/mcp/<키>), Drive 거울용 /export 추가. 배포는 아직 안 함.",
+  "decisions": [
+    "저장소는 GitHub 비공개 레포 sync/ 폴더 유지: 이력이 커밋으로 남고 무료",
+    "쓰기는 GraphQL createCommitOnBranch + expectedHeadOid: 최신본과 이력 로그를 한 커밋에, 그 사이 브랜치가 움직이면 최대 3번 재시도",
+    "읽기는 REST contents API 유지: 디렉터리 목록이 쉬움",
+    "덮어쓰기 보호는 base_updated 비교(409), 블록 붙여넣기는 머리의 base: 줄로 같은 보호",
+    "터미널 없는 배포는 worker.bundle.js 한 파일을 Cloudflare 대시보드 편집기에 붙여넣기",
+    "Gemini는 앱 스킬이 기본: 스킬 스크립트는 인터넷 불가라서 읽기는 Google Drive 거울 파일, 쓰기는 블록을 웹 페이지에 붙여넣기",
+    "Drive 거울은 Apps Script 시간 트리거(5분)로 /export를 받아 ai-sync-latest.md에 덮어씀, 읽기 전용 키 SYNC_READ_KEY 사용",
+    "Claude는 claude.ai 사용자 지정 커넥터로 /mcp/<SYNC_MCP_KEY> 연결: 무료 요금제도 1개 가능",
+    "개인 ChatGPT(Free·Go·Plus·Pro)는 GPT 새로 만들기 불가라 Actions 대신 프로젝트 지침 + 붙여넣기",
+    "민감정보는 서버와 스크립트 양쪽에서 422로 거부(토큰·키·주민번호·카드번호 대표 패턴)"
+  ],
+  "next_steps": [
+    "README를 터미널 없는 길 먼저로 다시 쓰기: 준비물(계정 vs 설치) 표를 경로별로",
+    "gemini/app-skill/ai-sync-manual/SKILL.md를 Drive 거울 읽기 + base: 줄 포함 블록 출력으로 고치기",
+    "drive-mirror/Code.gs 작성: setup()이 5분 트리거 생성, sync()가 /export?limit=10 받아 Drive 파일 갱신",
+    "claude/skills/ai-sync/SKILL.md 작성 후 zip으로 묶어 claude.ai에 올릴 수 있게 하기",
+    "gpt/project-instructions.md 작성: 붙여넣기 방식, Drive 연결 시 거울 파일 읽기",
+    "copilot: github.com Copilot 채팅에서 sync/handoff/<p>.md 읽기, 저장은 웹 페이지 붙여넣기로 안내",
+    "실제 배포 후 /health 확인, Claude 커넥터에서 sync_pull 한 번 시험"
+  ],
+  "open_questions": [
+    "Gem 지식 파일(Drive)이 스킬처럼 실시간 갱신되는지 문서에 없음, 확인 필요",
+    "Copilot 클라우드 에이전트 기본 환경에 Node가 있는지 문서에 없음: copilot-setup-steps.yml에서 actions/setup-node로 설치하는 예만 있음",
+    "추측: GraphQL 오류 type이 STALE_DATA가 아닐 수도 있어 메시지 'Expected branch to point to'로도 판별함",
+    "claude.ai 커넥터 Request headers는 베타라 계정에 따라 안 보일 수 있음: 그래서 URL 경로에 키"
+  ],
+  "files": [
+    "shared/handoff.mjs: 형식·경로·민감정보 규칙, parseBlock(붙여넣은 블록 → JSON)",
+    "shared/github.mjs: GitHub 읽기(REST)와 커밋 하나 쓰기(GraphQL), saveHandoff·putFile",
+    "shared/sync.mjs: 명령줄 도구(api|github|local), 스킬 scripts/로 복사됨",
+    "server/worker.js: API·웹 페이지·MCP 라우팅",
+    "server/page.mjs: 웹 페이지 HTML(불러오기·복사·붙여넣기 저장)",
+    "server/worker.bundle.js: 대시보드에 붙여넣는 한 파일(tools/build.mjs가 생성)",
+    "tools/build.mjs: 스킬 폴더 복사 + 묶음 생성, --check",
+    "tests/test.mjs: 가짜 GitHub(REST+GraphQL)로 원본·묶음 둘 다 시험"
+  ],
+  "prefs": [
+    "터미널은 아예 못 쓴다고 가정: 모든 설치는 웹 화면과 앱만으로",
+    "Gemini는 CLI 안 쓰고 스킬로",
+    "핸드오프는 토큰은 아끼되 작업 데이터는 빠짐없이, 잡담 없이",
+    "Gemini에는 할루시네이션 방지 규칙과 적극적인 웹 검색",
+    "Copilot은 GitHub(커밋·PR 링크)를 최대한 활용",
+    "답은 한국어로 짧게"
+  ],
+  "refs": [
+    "https://support.google.com/gemini/answer/17094296 (앱 스킬: 만 18세 이상, 스크립트 인터넷 불가)",
+    "https://workspaceupdates.googleblog.com/2026/11/share-skills-add-files-from-Drive-Notebook-Photos-to-skills-Gemini-app.html (스킬의 Drive 파일 실시간 갱신)",
+    "https://knowledge.workspace.google.com/p/gems-migration (Gem→스킬 전환 일정)",
+    "https://support.google.com/gemini/answer/16176929 (Gemini GitHub 앱: 읽기만, 업로드 시점 고정, 컴퓨터 웹만)",
+    "https://claude.com/docs/connectors/custom/remote-mcp (사용자 지정 커넥터, 무료 1개)",
+    "https://help.openai.com/en/articles/8770868 (개인 계정 GPT 생성 불가)",
+    "https://help.openai.com/en/articles/12584461-connecting-custom-mcp-servers-in-chatgpt (MCP는 Business·Enterprise·Edu, Pro는 읽기만)",
+    "https://developers.cloudflare.com/workers/configuration/secrets/ (대시보드 Settings > Variables and Secrets)",
+    "https://docs.github.com/en/copilot/how-tos/copilot-on-github/customize-copilot/customize-cloud-agent/configure-secrets-and-variables"
+  ],
+  "context": "GitHub 토큰: fine-grained, 동기화 레포 하나, Contents Read and write. Worker 변수: GITHUB_REPO(텍스트), GITHUB_BRANCH(텍스트, 기본 main), SYNC_API_KEY·GITHUB_TOKEN·SYNC_READ_KEY·SYNC_MCP_KEY(비밀).\n엔드포인트: GET /, /health, /latest?project=&format=md, /export?limit=, /items?prefix=, /item?path=; POST /handoff, /paste?project=&force=1; PUT /item; POST /mcp/<키>.\n오류 코드: 401 인증, 403 읽기 전용 키로 쓰기, 409 base 불일치·파일 존재·재시도 초과, 413 크기, 422 민감정보, 428 블록에 base 없음.\n제한: 핸드오프 60KB, 파일 500KB, 붙여넣기 120KB."
+}

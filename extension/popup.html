@@ -1,0 +1,18 @@
+<!doctype html>
+<html lang="ko"><head><meta charset="utf-8">
+<style>
+body{font:14px/1.45 system-ui,sans-serif;width:260px;margin:0;padding:12px;color:#222}
+h1{font-size:15px;margin:0 0 8px}label{font-size:12px;color:#555}
+input{width:100%;padding:6px;border:1px solid #bbb;border-radius:6px;font:inherit;box-sizing:border-box;margin-bottom:8px}
+button{width:100%;margin-top:6px;padding:8px;border:0;border-radius:6px;background:#2d5be3;color:#fff;font:inherit;cursor:pointer}
+button.alt{background:#666}a{font-size:12px}#msg{font-size:12px;margin-top:8px;white-space:pre-wrap}
+@media (prefers-color-scheme:dark){body{background:#1b1b1b;color:#eee}input{background:#111;color:#eee;border-color:#444}label{color:#aaa}}
+</style></head><body>
+<h1>ai-sync</h1>
+<label for="project">프로젝트</label><input id="project" placeholder="default" autocomplete="off">
+<button id="insert">최신본 넣기</button>
+<button id="save" class="alt">AI가 만든 블록 저장</button>
+<div id="msg"></div>
+<p><a href="#" id="opts">설정</a></p>
+<script src="popup.js"></script>
+</body></html>
