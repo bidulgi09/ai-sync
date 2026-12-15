@@ -1,6 +1,6 @@
 ---
 name: ai-sync
-description: ChatGPT, Gemini, GitHub Copilot과 작업을 주고받는 동기화(핸드오프). 사용자가 "싱크", "핸드오프", "넘겨", "가져와", "이어서 해줘"라고 하거나 다른 AI가 하던 작업을 이어받거나 넘길 때 사용한다. ai-sync 커넥터 도구(sync_pull, sync_push, sync_get, sync_put, sync_list)를 쓴다.
+description: ChatGPT, Gemini, GitHub Copilot, Grok과 작업을 주고받는 동기화(핸드오프). 사용자가 "싱크", "핸드오프", "넘겨", "가져와", "이어서 해줘"라고 하거나 다른 AI가 하던 작업을 이어받거나 넘길 때 사용한다. ai-sync 커넥터 도구(sync_pull, sync_push, sync_get, sync_put, sync_list)를 쓴다.
 ---
 
 # ai-sync (Claude용)

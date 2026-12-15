@@ -11,6 +11,7 @@ import {
   parseUpdated,
   sanitizeProject,
   parseBlock,
+  SOURCES,
 } from "../shared/handoff.mjs";
 import workerSrc from "../server/worker.js";
 import workerBundle from "../server/worker.bundle.js";
@@ -78,6 +79,8 @@ await t("민감정보 차단", () => {
   assert.equal(findSecret("카드 4111 1111 1111 1111"), "카드번호");
   assert.equal(findSecret("커밋 2026-12-15T08:40:00Z, 전화 010-1234-5678, 숫자 1234567890123"), null);
   assert.throws(() => buildHandoff({ source: "gpt", summary: "키는 AKIAABCDEFGHIJKLMNOP" }), /AWS/);
+  assert.throws(() => buildHandoff({ source: "grok", summary: "키는 xai-" + "a1".repeat(30) }), /xAI/);
+  assert.match(buildHandoff({ source: "grok", summary: "그록" }), /^source: grok$/m);
 });
 
 await t("덮어쓰기 보호(base_updated)", () => {
@@ -265,6 +268,14 @@ for (const [label, impl] of [["원본", workerSrc], ["묶음", workerBundle]]) {
     const again = await (await rpc("tools/call", { name: "sync_push", arguments: { project: "p1", base_updated: u, summary: "x" } })).json();
     assert.equal(again.result.isError, true);
     assert.match(again.result.content[0].text, /409/);
+    // Grok도 같은 커넥터 주소를 쓰고 source만 grok으로 보낸다
+    const pushTool = tools.result.tools.find((x) => x.name === "sync_push");
+    assert.deepEqual(pushTool.inputSchema.properties.source.enum, SOURCES);
+    const u2 = /updated=(\S+)/.exec(push.result.content[0].text)[1];
+    const g = await (await rpc("tools/call", { name: "sync_push", arguments: { source: "grok", project: "p1", base_updated: u2, summary: "그록" } })).json();
+    assert.match(g.result.content[0].text, /^OK updated=/, JSON.stringify(g));
+    const latest = await (await rpc("tools/call", { name: "sync_pull", arguments: { project: "p1" } })).json();
+    assert.match(latest.result.content[0].text, /^source: grok$/m);
   });
 }
 
@@ -384,6 +395,8 @@ await t("확장: 화면 글에서 넘기기 블록 찾기", () => {
   const latest = buildHandoff({ source: "claude", summary: "x" });
   assert.equal(AiSyncBlock.inspect(latest).outgoing, false, "가져온 최신본(updated 있음)은 저장 대상 아님");
   assert.equal(AiSyncBlock.inspect("---\nsource: bard\n---\n## 상태\nx"), null);
+  assert.deepEqual([...AiSyncBlock.SOURCES], SOURCES, "확장의 출처 목록이 서버와 같다");
+  assert.equal(AiSyncBlock.inspect("---\nsource: grok\nproject: g\nbase: none\n---\n## 상태\n그록 끝").source, "grok");
   assert.equal(AiSyncBlock.inspect("그냥 코드\n---\nfoo: 1"), null);
   const indented = AiSyncBlock.inspect("  ---\n  source: gemini\n  base: none\n  ---\n## 상태\n들여씀");
   assert.equal(parseBlock(indented.text).summary, "들여씀");
@@ -394,6 +407,9 @@ await t("확장: 사이트 구분", () => {
   assert.equal(d("https://chatgpt.com/c/1"), "chatgpt");
   assert.equal(d("https://gemini.google.com/app/1"), "gemini");
   assert.equal(d("https://github.com/copilot/c/1"), "copilot");
+  assert.equal(d("https://grok.com/chat/1"), "grok");
+  assert.equal(d("https://x.com/i/grok?conversation=1"), "grok-x");
+  assert.equal(d("https://x.com/home"), "generic");
   assert.equal(d("https://example.com/"), "generic");
 });
 
@@ -401,7 +417,7 @@ await t("확장: Worker와 주고받기(가져오기·저장·충돌)", async ()
   assert.equal(ext.normalizeUrl("ai-sync.me.workers.dev/x"), "https://ai-sync.me.workers.dev");
   assert.throws(() => ext.normalizeUrl("http://ai-sync.me.workers.dev"), /https/);
   const s = { url: W, key: "k", project: "extp" };
-  assert.deepEqual(await ext.checkHealth(s), { ok: true, version: "1.2.2" });
+  assert.deepEqual(await ext.checkHealth(s), { ok: true, version: "1.3.0" });
   const none = await ext.fetchLatest(s);
   assert.equal(none.none, true);
   assert.match(ext.insertTextFor(none), /base: none/);

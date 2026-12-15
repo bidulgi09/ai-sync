@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: AI Sync API
-  description: Claude, ChatGPT, Gemini, GitHub Copilot이 작업 상태를 주고받는 동기화 API
+  description: Claude, ChatGPT, Gemini, GitHub Copilot, Grok이 작업 상태를 주고받는 동기화 API
   version: 1.1.0
 servers:
   - url: https://ai-sync.YOUR-SUBDOMAIN.workers.dev

@@ -1,6 +1,6 @@
 ---
 name: ai-sync
-description: Claude, ChatGPT, GitHub Copilot과 작업을 주고받는 동기화(핸드오프). 사용자가 "싱크", "핸드오프", "넘겨", "가져와", "이어서 해줘"라고 하거나 `---`와 `source:`로 시작하는 핸드오프 블록을 붙여넣으면 사용한다.
+description: Claude, ChatGPT, GitHub Copilot, Grok과 작업을 주고받는 동기화(핸드오프). 사용자가 "싱크", "핸드오프", "넘겨", "가져와", "이어서 해줘"라고 하거나 `---`와 `source:`로 시작하는 핸드오프 블록을 붙여넣으면 사용한다.
 ---
 
 # ai-sync (Gemini 앱용)

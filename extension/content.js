@@ -295,7 +295,7 @@
   (async () => {
     const r = await send({ type: "ui" });
     if (r && r.ok) uiPrefs = r;
-    // 확장이 원래 붙는 사이트(ChatGPT·Gemini·Copilot)에서만 버튼을 늘 보인다. 팝업으로 불러온 다른 사이트는 결과 창만.
+    // 확장이 원래 붙는 사이트(ChatGPT·Gemini·Copilot·Grok)에서만 버튼을 늘 보인다. 팝업으로 불러온 다른 사이트는 결과 창만.
     if (site.id === "generic") uiPrefs.showButton = false;
     ui();
     refreshBadge();

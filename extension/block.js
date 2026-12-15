@@ -1,7 +1,7 @@
 // ai-sync 확장: 화면 글에서 핸드오프 블록을 찾아 머리를 읽는다(페이지·node 공용, DOM 없음).
 // AI가 넘기는 블록은 source가 있고 updated가 없다(서버가 붙임). 가져온 최신본은 updated가 있어서 저장 대상이 아니다.
 (function (g) {
-  const SOURCES = ["claude", "gpt", "gemini", "copilot"];
+  const SOURCES = ["claude", "gpt", "gemini", "copilot", "grok"];
 
   function inspect(raw) {
     let t = String(raw || "").replace(/\r\n?/g, "\n").replace(/ /g, " ");

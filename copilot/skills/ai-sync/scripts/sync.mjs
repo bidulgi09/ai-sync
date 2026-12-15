@@ -33,7 +33,7 @@ const HELP = `사용법: node sync.mjs <명령> [옵션]
   pull [project]                       최신 핸드오프 본문 출력 (없으면 NONE, 종료코드 3)
   push [project] --source S [--base T|none] [--dry-run] [--json FILE]
                                        핸드오프 저장. JSON은 FILE 또는 표준입력.
-                                       S: claude|gpt|gemini|copilot, T: pull로 읽은 updated 값
+                                       S: claude|gpt|gemini|copilot|grok, T: pull로 읽은 updated 값
   ls [prefix]                          sync/ 아래 목록
   get <path>                           파일 하나 출력
   put <path> [--from FILE] [--overwrite] [--message M]

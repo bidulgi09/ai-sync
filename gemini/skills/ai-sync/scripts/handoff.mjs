@@ -3,7 +3,7 @@
 // 스킬 폴더 안의 scripts/handoff.mjs는 이 파일의 복사본이다. 고친 뒤에는 `node tools/build.mjs`로 복사한다.
 
 export const ROOT = "sync/";
-export const SOURCES = ["claude", "gpt", "gemini", "copilot"];
+export const SOURCES = ["claude", "gpt", "gemini", "copilot", "grok"];
 const PATH_RE = /^[\p{L}\p{N}._\- \/]+$/u;
 const MAX_HANDOFF = 60_000; // 핸드오프는 요약이다. 긴 코드·문서는 files/에 따로 저장하고 경로만 적는다.
 
@@ -65,6 +65,7 @@ const SECRET_PATTERNS = [
   ["OpenAI/Anthropic 키", /\bsk-(ant-)?[A-Za-z0-9_-]{20,}/],
   ["Google API 키", /\bAIza[0-9A-Za-z_-]{35}\b/],
   ["AWS 키", /\bAKIA[0-9A-Z]{16}\b/],
+  ["xAI 키", /\bxai-[A-Za-z0-9]{40,}/],
   ["Slack 토큰", /\bxox[abprs]-[A-Za-z0-9-]{10,}/],
   ["개인 키", /-----BEGIN [A-Z ]*PRIVATE KEY-----/],
   ["주민등록번호", /\b\d{6}-[1-4]\d{6}\b/],

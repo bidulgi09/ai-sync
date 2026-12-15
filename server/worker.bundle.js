@@ -7,7 +7,7 @@
 // 스킬 폴더 안의 scripts/handoff.mjs는 이 파일의 복사본이다. 고친 뒤에는 `node tools/build.mjs`로 복사한다.
 
 const ROOT = "sync/";
-const SOURCES = ["claude", "gpt", "gemini", "copilot"];
+const SOURCES = ["claude", "gpt", "gemini", "copilot", "grok"];
 const PATH_RE = /^[\p{L}\p{N}._\- \/]+$/u;
 const MAX_HANDOFF = 60_000; // 핸드오프는 요약이다. 긴 코드·문서는 files/에 따로 저장하고 경로만 적는다.
 
@@ -69,6 +69,7 @@ const SECRET_PATTERNS = [
   ["OpenAI/Anthropic 키", /\bsk-(ant-)?[A-Za-z0-9_-]{20,}/],
   ["Google API 키", /\bAIza[0-9A-Za-z_-]{35}\b/],
   ["AWS 키", /\bAKIA[0-9A-Z]{16}\b/],
+  ["xAI 키", /\bxai-[A-Za-z0-9]{40,}/],
   ["Slack 토큰", /\bxox[abprs]-[A-Za-z0-9-]{10,}/],
   ["개인 키", /-----BEGIN [A-Z ]*PRIVATE KEY-----/],
   ["주민등록번호", /\b\d{6}-[1-4]\d{6}\b/],
@@ -420,7 +421,7 @@ $("save").onclick=async()=>{msg("저장하는 중...");const r=await fetch("/pas
 </script></body></html>`;
 
 // ---- server/worker.js ----
-// AI 동기화 API (Cloudflare Worker) - Claude, ChatGPT, Gemini, GitHub Copilot 공용
+// AI 동기화 API (Cloudflare Worker) - Claude, ChatGPT, Gemini, GitHub Copilot, Grok 공용
 // 저장소: GitHub 레포의 sync/ 디렉터리. 쓰기는 항상 커밋 하나(shared/github.mjs).
 //
 // 대시보드 Settings > Variables and Secrets에 넣는 값:
@@ -429,7 +430,7 @@ $("save").onclick=async()=>{msg("저장하는 중...");const r=await fetch("/pas
 //   SYNC_API_KEY    (비밀) 읽기·쓰기 키
 //   GITHUB_TOKEN    (비밀) 대상 레포 Contents 읽기/쓰기 fine-grained 토큰
 //   SYNC_READ_KEY   (비밀, 선택) 읽기 전용 키. Google Drive 거울(Apps Script)용
-//   SYNC_MCP_KEY    (비밀, 선택) Claude 커넥터 주소(/mcp/<키>)에 쓰는 키. 없으면 SYNC_API_KEY
+//   SYNC_MCP_KEY    (비밀, 선택) Claude·Grok 커넥터 주소(/mcp/<키>)에 쓰는 키. 없으면 SYNC_API_KEY
 //
 // 터미널 없이 배포할 때는 이 파일 대신 worker.bundle.js(한 파일로 묶은 것)를 대시보드에 붙여넣는다.
 
@@ -461,7 +462,7 @@ async function exportLatest(gh, limit) {
   return docs.slice(0, limit).join("\n");
 }
 
-// ---------- Claude 커넥터(MCP, Streamable HTTP의 JSON 응답 방식) ----------
+// ---------- Claude·Grok 커넥터(MCP, Streamable HTTP의 JSON 응답 방식) ----------
 const FIELD_SCHEMA = Object.fromEntries(
   SECTIONS.map(([k, t]) => [
     k,
@@ -485,7 +486,7 @@ const TOOLS = [
       type: "object",
       required: ["summary", "base_updated"],
       properties: {
-        source: { type: "string", enum: ["claude", "gpt", "gemini", "copilot"], description: "보통 claude. 사용자가 붙여넣은 다른 AI의 블록을 저장할 때만 그 블록의 source" },
+        source: { type: "string", enum: SOURCES, description: "이 도구를 부르는 AI 자신(Claude는 claude, Grok은 grok). 사용자가 붙여넣은 다른 AI의 블록을 저장할 때만 그 블록의 source" },
         project: { type: "string" },
         base_updated: { type: "string" },
         ...FIELD_SCHEMA,
@@ -557,8 +558,8 @@ async function handleMcp(req, env) {
       return ok({
         protocolVersion: MCP_VERSIONS.includes(want) ? want : MCP_VERSIONS[0],
         capabilities: { tools: {} },
-        serverInfo: { name: "ai-sync", version: "1.2.0" },
-        instructions: "Claude·ChatGPT·Gemini·Copilot 사이 작업 핸드오프 저장소. '싱크 가져와'는 sync_pull, '싱크 넘겨'는 sync_pull 후 합쳐서 sync_push.",
+        serverInfo: { name: "ai-sync", version: "1.3.0" },
+        instructions: "Claude·ChatGPT·Gemini·Copilot·Grok 사이 작업 핸드오프 저장소. '싱크 가져와'는 sync_pull, '싱크 넘겨'는 sync_pull 후 합쳐서 sync_push(source는 부르는 AI 자신).",
       });
     }
     case "ping":
@@ -590,14 +591,14 @@ function authLevel(req, env) {
 async function handle(req, env) {
   const url = new URL(req.url);
   const p = url.pathname;
-  if (p === "/health") return jsonRes({ ok: true, version: "1.2.2" });
+  if (p === "/health") return jsonRes({ ok: true, version: "1.3.0" });
   if (p === "/" && req.method === "GET") {
     return new Response(PAGE_HTML, {
       headers: { "content-type": "text/html; charset=utf-8", "x-frame-options": "DENY", "referrer-policy": "no-referrer" },
     });
   }
 
-  // Claude 커넥터는 401을 받으면 OAuth 로그인을 시작하려다 "로그인을 시작할 수 없음"으로 실패한다.
+  // Claude(그리고 같은 방식의 Grok) 커넥터는 401을 받으면 OAuth 로그인을 시작하려다 "로그인을 시작할 수 없음"으로 실패한다.
   // 이 서버는 OAuth를 쓰지 않으므로 OAuth 탐색 경로와 커넥터 키 오류에는 401 대신 404를 돌려준다.
   if (p.startsWith("/.well-known/")) return jsonRes({ error: "없음" }, 404);
 

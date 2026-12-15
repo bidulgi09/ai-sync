@@ -48,6 +48,30 @@
       answers: ['[data-testid*="assistant-message"]', '[class*="AssistantMessage"]', '[class*="ChatMessage-module__assistant"]', ".markdown-body"],
       code: ["pre code", "pre"],
     },
+    {
+      // grok.com: 실제 화면에서 확인하지 못한 추정 선택자. 안 맞으면 GENERIC과 페이지 전체 검색으로 넘어간다.
+      id: "grok",
+      name: "Grok",
+      test: (l) => /(^|\.)grok\.com$/.test(l.hostname),
+      input: [
+        '.query-bar [contenteditable="true"]',
+        'div.tiptap.ProseMirror[contenteditable="true"]',
+        'textarea[aria-label*="Grok"]',
+        'form [contenteditable="true"]',
+        "form textarea",
+      ],
+      answers: ['[data-testid="assistant-message"]', ".items-start .message-bubble", ".response-content-markdown"],
+      code: ["pre code", "pre"],
+    },
+    {
+      // X 안의 Grok(x.com/i/grok). 이것도 추정 선택자다.
+      id: "grok-x",
+      name: "Grok (X)",
+      test: (l) => (l.hostname === "x.com" || l.hostname === "twitter.com") && l.pathname.startsWith("/i/grok"),
+      input: ['textarea[placeholder*="Grok"]', 'textarea[placeholder*="Ask"]', "main textarea"],
+      answers: [],
+      code: ["pre code", "pre"],
+    },
   ];
 
   const GENERIC = {
