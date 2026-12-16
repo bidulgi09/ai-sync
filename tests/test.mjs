@@ -11,8 +11,11 @@ import {
   parseUpdated,
   sanitizeProject,
   parseBlock,
+  parseLogName,
+  pageUrl,
   SOURCES,
 } from "../shared/handoff.mjs";
+import { lineDiff, SHORTCUTS, PAGE_HTML, SW_JS, MANIFEST } from "../server/page.mjs";
 import workerSrc from "../server/worker.js";
 import workerBundle from "../server/worker.bundle.js";
 import { run } from "../shared/sync.mjs";
@@ -260,6 +263,92 @@ for (const [label, impl] of [["원본", workerSrc], ["묶음", workerBundle]]) {
     assert.deepEqual(ls.data.items.map((i) => i.path), ["sync/files/p1/a.txt"]);
   });
 
+  await t(`Worker(${label}): 홈 화면 앱(PWA) 파일과 바로가기`, async () => {
+    const page = await (await fetch(W + "/?project=p1")).text();
+    assert.match(page, /<link rel="manifest" href="\/manifest.webmanifest">/);
+    assert.match(page, /<link rel="apple-touch-icon" href="\/apple-touch-icon.png">/);
+    assert.match(page, /serviceWorker\.register\("\/sw\.js"\)/);
+    for (const s of SHORTCUTS) assert.ok(page.includes(`href="${s.url}"`), s.name);
+    assert.deepEqual(SHORTCUTS.map((s) => s.name), ["Claude", "ChatGPT", "Copilot", "Gemini", "Grok"]);
+    // 페이지 스크립트가 문법 오류 없이 읽힌다(String.raw 안의 글이 깨지지 않았는지)
+    const script = /<script>([\s\S]*)<\/script>/.exec(page)[1];
+    assert.doesNotThrow(() => new vm.Script(script));
+    assert.ok(!/\$\{/.test(page), "치환 안 된 자리 표시가 없다");
+    const man = await fetch(W + "/manifest.webmanifest");
+    assert.match(man.headers.get("content-type"), /manifest\+json/);
+    const mj = await man.json();
+    assert.equal(mj.display, "standalone");
+    assert.equal(mj.start_url, "/");
+    for (const ic of mj.icons) {
+      const r = await fetch(W + ic.src);
+      assert.equal(r.status, 200, ic.src);
+      assert.equal(r.headers.get("content-type"), "image/png");
+      const b = new Uint8Array(await r.arrayBuffer());
+      assert.deepEqual([...b.slice(1, 4)], [80, 78, 71], "PNG");
+    }
+    assert.equal((await fetch(W + "/apple-touch-icon.png")).status, 200);
+    const sw = await fetch(W + "/sw.js");
+    assert.match(sw.headers.get("content-type"), /javascript/);
+    const swText = await sw.text();
+    assert.doesNotThrow(() => new vm.Script(swText));
+    assert.ok(!/latest|history|item|authorization/.test(swText), "API 응답은 저장하지 않는다");
+    // 셋 다 고정된 글이라 서버 설정(키·레포)이 들어가지 않는다
+    assert.equal(page, PAGE_HTML);
+    assert.equal(swText, SW_JS);
+    assert.deepEqual(mj, JSON.parse(MANIFEST));
+  });
+
+  await t(`Worker(${label}): 저장하면 불러오는 곳 링크`, async () => {
+    const cur = parseUpdated((await call("GET", "/latest?project=p1&format=md")).data);
+    const blk = `---\nsource: gpt\nproject: p1\nbase: ${cur}\n---\n## 상태\n링크 확인\n`;
+    const r = await call("POST", "/paste", blk, "k", true);
+    assert.equal(r.status, 200, JSON.stringify(r.data));
+    assert.equal(r.data.page, `${W}/?project=p1`);
+    const h = await call("POST", "/handoff", { source: "gpt", project: "새 프로젝트", summary: "x", base_updated: "none" });
+    assert.equal(h.data.page, `${W}/?project=${encodeURIComponent("새-프로젝트")}`);
+    assert.equal(pageUrl("https://a.b/", "x y"), "https://a.b/?project=x-y");
+  });
+
+  await t(`Worker(${label}): 이전 버전 보기와 되돌리기`, async () => {
+    await new Promise((r) => setTimeout(r, 5));
+    const h = await call("GET", "/history?project=p1", null, "r");
+    assert.equal(h.status, 200, JSON.stringify(h.data));
+    const items = h.data.items;
+    assert.ok(items.length >= 3);
+    assert.ok(items.every((x, i) => i === 0 || items[i - 1].time >= x.time), "새것부터");
+    assert.equal(items[0].current, true, "가장 새 이력이 지금 최신본");
+    assert.ok(items.slice(1).every((x) => !x.current));
+    const cur = h.data.updated;
+    assert.equal(cur, parseUpdated((await call("GET", "/latest?project=p1&format=md")).data));
+    assert.equal(items[0].time, cur, "이력 파일 시각 = updated");
+    const old = items[items.length - 1];
+    const oldMd = (await call("GET", "/item?path=" + encodeURIComponent(old.path), null, "r")).data.content;
+    const oldSummary = /## 상태\n([^\n]+)/.exec(oldMd)[1];
+    // 읽기 키로는 못 되돌린다
+    assert.equal((await call("POST", "/restore", { project: "p1", path: old.path, base_updated: cur }, "r")).status, 403);
+    // 다른 프로젝트의 파일, 이상한 경로, base 없음은 거절
+    assert.equal((await call("POST", "/restore", { project: "p2", path: old.path, base_updated: cur })).status, 400);
+    assert.equal((await call("POST", "/restore", { project: "p1", path: "handoff/p1.md", base_updated: cur })).status, 400);
+    assert.equal((await call("POST", "/restore", { project: "p1", path: "log/p1/../../x.md", base_updated: cur })).status, 400);
+    assert.equal((await call("POST", "/restore", { project: "p1", path: old.path })).status, 428);
+    // 그 사이 새 저장이 있었으면(오래된 base) 409
+    assert.equal((await call("POST", "/restore", { project: "p1", path: old.path, base_updated: old.time })).status, 409);
+    const before = commits.length;
+    const r = await call("POST", "/restore", { project: "p1", path: old.path, base_updated: cur });
+    assert.equal(r.status, 200, JSON.stringify(r.data));
+    assert.equal(r.data.page, `${W}/?project=p1`);
+    assert.equal(commits.length, before + 1, "커밋 하나");
+    assert.match(commits[commits.length - 1].headline, /^sync: restore /);
+    const now = (await call("GET", "/latest?project=p1&format=md")).data;
+    assert.ok(now.includes(`## 상태\n${oldSummary}`), "예전 내용이 최신본으로");
+    assert.match(now, new RegExp(`되돌림: ${parseUpdated(oldMd)} 버전`));
+    assert.match(now, new RegExp(`^prev: ${cur}$`, "m"));
+    const h2 = await call("GET", "/history?project=p1");
+    assert.equal(h2.data.items.length, items.length + 1, "이력은 지우지 않고 하나 늘어남");
+    assert.equal(h2.data.items[0].current, true);
+    assert.deepEqual((await call("GET", "/history?project=없음")).data.items, []);
+  });
+
   await t(`Worker(${label}): Claude 커넥터(MCP)`, async () => {
     const rpc = async (method, params, path = "/mcp/m", id = 1) =>
       (await fetch(W + path, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ jsonrpc: "2.0", id, method, params }) }));
@@ -275,6 +364,7 @@ for (const [label, impl] of [["원본", workerSrc], ["묶음", workerBundle]]) {
     const u = parseUpdated(pull.result.content[0].text);
     const push = await (await rpc("tools/call", { name: "sync_push", arguments: { project: "p1", base_updated: u, summary: "클로드", next_steps: ["a"] } })).json();
     assert.match(push.result.content[0].text, /^OK updated=/);
+    assert.match(push.result.content[0].text, new RegExp(`\\n불러오는 곳: ${W}/\\?project=p1$`), "저장 뒤 대화창에 보여 줄 링크(키 없음)");
     const again = await (await rpc("tools/call", { name: "sync_push", arguments: { project: "p1", base_updated: u, summary: "x" } })).json();
     assert.equal(again.result.isError, true);
     assert.match(again.result.content[0].text, /409/);
@@ -309,6 +399,7 @@ await t("CLI api 방식", async () => {
   const u = parseUpdated(p.out);
   const push = await cli(["push", "p1", "--source", "claude", "--base", u], cfg, JSON.stringify({ summary: "클로드가 이어받음" }));
   assert.match(push.out, /^OK updated=/);
+  assert.match(push.out, new RegExp(`불러오는 곳: ${W}/\\?project=p1`));
   assert.equal((await cli(["push", "p1", "--source", "claude", "--base", u], cfg, '{"summary":"x"}')).code, 409);
   assert.equal((await cli(["pull", "nope"], cfg)).code, 3);
   assert.equal((await cli(["put", "files/p1/a.txt"], cfg, "v3")).code, 409);
@@ -487,6 +578,32 @@ await t("자동 핸드오프: 한도에서 할 일", () => {
   assert.deepEqual(plan({ trigger: "estimate", hasBlock: true, toolSite: true }, { autoSave: true }), ["askHandoff"]);
 });
 
+await t("이력 파일 이름, 줄 비교", () => {
+  assert.deepEqual(parseLogName("sync/log/p1/2026-12-15T11-48-00-123Z-claude.md"), {
+    path: "sync/log/p1/2026-12-15T11-48-00-123Z-claude.md",
+    time: "2026-12-15T11:48:00.123Z",
+    source: "claude",
+  });
+  assert.equal(parseLogName("sync/log/p1/README.md"), null);
+  assert.deepEqual(lineDiff("a\nb\nc", "a\nx\nc"), [[" ", "a"], ["-", "b"], ["+", "x"], [" ", "c"]]);
+  assert.deepEqual(lineDiff("a", "a"), [[" ", "a"]]);
+  assert.deepEqual(lineDiff("", "z").filter((x) => x[0] !== " "), [["-", ""], ["+", "z"]]);
+  assert.equal(lineDiff("x\n".repeat(3000), "y\n".repeat(3000)), null, "너무 길면 비교 안 함");
+});
+
+await t("AI 지침: 저장 뒤 불러오는 곳 링크", () => {
+  const read = (f) => readFileSync(new URL(`../${f}`, import.meta.url), "utf8");
+  for (const f of ["claude/skills/ai-sync/SKILL.md", "gpt/instructions.md", "gemini/skills/ai-sync/SKILL.md", "copilot/skills/ai-sync/SKILL.md", "grok/instructions.md"])
+    assert.match(read(f), /불러오는 곳/, f);
+  // 붙여넣기 AI는 서버 응답이 없으니 사용자가 한 번 적어 둔 주소로 링크를 만든다. 키는 적지 않는다.
+  for (const f of ["gpt/paste-instructions.md", "gemini/app-skill/ai-sync/SKILL.md", "copilot/web-instructions.md", "grok/instructions.md"]) {
+    const txt = read(f);
+    assert.equal(txt.match(/^ai-sync 주소: https:\/\/여기에-내-Worker-주소$/gm)?.length, 1, `${f}: 고칠 주소 줄 하나`);
+    assert.match(txt, /불러오는 곳: <ai-sync 주소>\/\?project=<프로젝트>/, f);
+    assert.match(txt, /키는 절대 적지 않는다/, f);
+  }
+});
+
 await t("AI 지침: 체크포인트 줄", () => {
   const files = [
     "claude/skills/ai-sync/SKILL.md",
@@ -544,13 +661,14 @@ await t("확장: Worker와 주고받기(가져오기·저장·충돌)", async ()
   assert.equal(ext.normalizeUrl("ai-sync.me.workers.dev/x"), "https://ai-sync.me.workers.dev");
   assert.throws(() => ext.normalizeUrl("http://ai-sync.me.workers.dev"), /https/);
   const s = { url: W, key: "k", project: "extp" };
-  assert.deepEqual(await ext.checkHealth(s), { ok: true, version: "1.4.0" });
+  assert.deepEqual(await ext.checkHealth(s), { ok: true, version: "1.5.0" });
   const none = await ext.fetchLatest(s);
   assert.equal(none.none, true);
   assert.match(ext.insertTextFor(none), /base: none/);
   const blk = (base) => `---\nsource: gemini\nproject: default\n${base}---\n## 상태\n확장 저장\n`;
   const saved = await ext.saveBlock(s, blk("base: none\n"));
   assert.equal(saved.ok, true, JSON.stringify(saved));
+  assert.equal(saved.page, `${W}/?project=extp`, "저장 뒤 불러오는 곳 링크");
   const l = await ext.fetchLatest(s);
   assert.equal(l.updated, saved.updated);
   assert.match(l.text, /project: extp/, "블록이 default면 설정의 프로젝트로");

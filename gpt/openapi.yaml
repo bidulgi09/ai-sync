@@ -67,6 +67,7 @@ paths:
                   ok: { type: boolean }
                   commit: { type: string }
                   updated: { type: string }
+                  page: { type: string, description: "불러오는 곳(웹 페이지 주소, 키 없음). 저장 뒤 사용자에게 보여 준다" }
         "409":
           description: 그 사이 다른 AI가 새 핸드오프를 저장함. 다시 가져와 합친 뒤 재시도
   /items:

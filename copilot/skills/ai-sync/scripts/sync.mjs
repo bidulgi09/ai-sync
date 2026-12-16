@@ -274,7 +274,7 @@ export async function run(argv, { cfg = loadConfig(), stdin = readStdin, out = (
       if (pos[1]) body.project = pos[1];
       if (typeof opt.base === "string") body.base_updated = opt.base;
       const r = await store.handoff(body);
-      out(`OK updated=${r.updated} path=${r.path}${r.note ? ` (${r.note})` : ""}\n`);
+      out(`OK updated=${r.updated} path=${r.path}${r.note ? ` (${r.note})` : ""}\n${r.page ? `불러오는 곳: ${r.page}\n` : ""}`);
       return 0;
     }
     case "ls": {

@@ -9,7 +9,7 @@ import { fileURLToPath } from "node:url";
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
 const FILES = ["sync.mjs", "handoff.mjs", "github.mjs"];
 export const TARGETS = ["gemini/skills/ai-sync/scripts", "copilot/skills/ai-sync/scripts"];
-const BUNDLE_PARTS = ["shared/handoff.mjs", "shared/github.mjs", "server/page.mjs", "server/worker.js"];
+const BUNDLE_PARTS = ["shared/handoff.mjs", "shared/github.mjs", "server/icons.mjs", "server/page.mjs", "server/worker.js"];
 export const BUNDLE = "server/worker.bundle.js";
 
 // 아주 단순한 묶기: import 문을 지우고, 이름 붙은 export를 일반 선언으로 바꾼다(export default만 남김).

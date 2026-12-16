@@ -81,7 +81,9 @@ export async function saveBlock({ url, key, project }, text, { force = false } =
     });
     if (!r.ok) return errorOf(r);
     const d = await r.json().catch(() => ({}));
-    return { ok: true, updated: d.updated || null, path: d.path || null };
+    // page: 저장 뒤 보여 줄 "불러오는 곳"(Worker 웹 페이지 주소, 키 없음). https만 받는다.
+    const page = typeof d.page === "string" && /^https:\/\/[^\s]+$/.test(d.page) ? d.page : null;
+    return { ok: true, updated: d.updated || null, path: d.path || null, page };
   } catch (e) {
     return netError(e);
   }

@@ -11,9 +11,10 @@
 //
 // 터미널 없이 배포할 때는 이 파일 대신 worker.bundle.js(한 파일로 묶은 것)를 대시보드에 붙여넣는다.
 
-import { ROOT, SOURCES, SyncError, normalizePath, sanitizeProject, handoffPath, parseBlock, SECTIONS } from "../shared/handoff.mjs";
+import { ROOT, SOURCES, SyncError, normalizePath, sanitizeProject, handoffPath, parseBlock, parseUpdated, parseLogName, pageUrl, SECTIONS } from "../shared/handoff.mjs";
 import { createGithub } from "../shared/github.mjs";
-import { PAGE_HTML } from "./page.mjs";
+import { PAGE_HTML, MANIFEST, SW_JS } from "./page.mjs";
+import { ICONS } from "./icons.mjs";
 
 const jsonRes = (obj, status = 200) =>
   new Response(JSON.stringify(obj), { status, headers: { "content-type": "application/json; charset=utf-8" } });
@@ -37,6 +38,36 @@ async function exportLatest(gh, limit) {
   const updated = (md) => /^updated: (.+)$/m.exec(md)?.[1] || "";
   docs.sort((a, b) => updated(b).localeCompare(updated(a)));
   return docs.slice(0, limit).join("\n");
+}
+
+// 이전 버전 목록: sync/log/<project>/ 의 이력 파일(새것부터). 지금 최신본과 같은 저장이면 current.
+async function historyOf(gh, project) {
+  const p = sanitizeProject(project);
+  const [files, latest] = await Promise.all([gh.list(`${ROOT}log/${p}`), gh.read(handoffPath(p))]);
+  const updated = latest ? parseUpdated(latest.content) : null;
+  const source = latest ? /^source: (.+)$/m.exec(latest.content)?.[1]?.trim() : null;
+  const items = files.filter((f) => f.type === "file").map((f) => parseLogName(f.path)).filter(Boolean);
+  items.sort((a, b) => b.time.localeCompare(a.time));
+  // 예전 저장은 이력 파일 시각과 updated가 몇 ms 다를 수 있어 가장 새 이력 하나만 3초 안이면 같은 것으로 본다.
+  if (items[0] && updated && items[0].source === source && Math.abs(Date.parse(items[0].time) - Date.parse(updated)) < 3000) items[0].current = true;
+  return { project: p, updated, items };
+}
+
+// 이전 버전 되돌리기: 그 이력 파일 내용을 새 핸드오프로 다시 저장한다(커밋 하나 추가, 이력은 지우지 않음).
+// base_updated는 사용자가 본 최신본의 updated. 그 사이 누가 저장했으면 409.
+async function restoreVersion(gh, body) {
+  const project = sanitizeProject(body?.project);
+  const path = normalizePath(String(body?.path || ""));
+  const info = parseLogName(path);
+  if (!info || !path.startsWith(`${ROOT}log/${project}/`)) throw new SyncError(400, "이 프로젝트의 이전 버전 파일이 아닙니다");
+  if (body.base_updated == null || body.base_updated === "") throw new SyncError(428, "base_updated(지금 본 최신본의 updated)가 필요합니다");
+  const item = await gh.read(path);
+  if (!item) throw new SyncError(404, "이전 버전 파일이 없습니다");
+  const old = parseBlock(item.content);
+  const oldUpdated = parseUpdated(item.content) || info.time;
+  const note = `되돌림: ${oldUpdated} 버전을 다시 최신본으로(되돌리기 전 최신: ${body.base_updated})`;
+  const next = { ...old, project, base_updated: String(body.base_updated), context: [old.context, note].filter(Boolean).join("\n") };
+  return gh.saveHandoff(next, { message: `sync: restore ${oldUpdated} (${project})` });
 }
 
 // ---------- Claude·Grok 커넥터(MCP, Streamable HTTP의 JSON 응답 방식) ----------
@@ -91,7 +122,7 @@ const TOOLS = [
   },
 ];
 
-async function callTool(gh, name, a = {}) {
+async function callTool(gh, name, a = {}, origin = "") {
   switch (name) {
     case "sync_pull": {
       const item = await gh.read(handoffPath(a.project));
@@ -99,7 +130,8 @@ async function callTool(gh, name, a = {}) {
     }
     case "sync_push": {
       const r = await gh.saveHandoff({ ...a, source: a.source || "claude" });
-      return `OK updated=${r.updated} path=${r.path}`;
+      // 저장 뒤 대화창에 보여 줄 "불러오는 곳" 링크(키 없음. 페이지가 기기에 기억한 키를 쓴다).
+      return `OK updated=${r.updated} path=${r.path}\n불러오는 곳: ${pageUrl(origin, a.project)}`;
     }
     case "sync_list":
       return (await gh.listUnder(a.prefix || "")).map((i) => `${i.type === "dir" ? "d" : "f"} ${i.path}`).join("\n") || "(비어 있음)";
@@ -118,7 +150,7 @@ async function callTool(gh, name, a = {}) {
 
 const MCP_VERSIONS = ["2025-11-25", "2025-06-18", "2025-03-26"];
 
-async function handleMcp(req, env) {
+async function handleMcp(req, env, origin) {
   if (req.method !== "POST") return new Response(null, { status: 405, headers: { allow: "POST" } });
   let msg;
   try {
@@ -135,7 +167,7 @@ async function handleMcp(req, env) {
       return ok({
         protocolVersion: MCP_VERSIONS.includes(want) ? want : MCP_VERSIONS[0],
         capabilities: { tools: {} },
-        serverInfo: { name: "ai-sync", version: "1.4.0" },
+        serverInfo: { name: "ai-sync", version: "1.5.0" },
         instructions: "Claude·ChatGPT·Gemini·Copilot·Grok 사이 작업 핸드오프 저장소. '싱크 가져와'는 sync_pull, '싱크 넘겨'는 sync_pull 후 합쳐서 sync_push(source는 부르는 AI 자신).",
       });
     }
@@ -145,7 +177,7 @@ async function handleMcp(req, env) {
       return ok({ tools: TOOLS });
     case "tools/call": {
       try {
-        const text = await callTool(store(env), msg.params?.name, msg.params?.arguments);
+        const text = await callTool(store(env), msg.params?.name, msg.params?.arguments, origin);
         return ok({ content: [{ type: "text", text }] });
       } catch (e) {
         const text = e instanceof SyncError ? `오류 ${e.status}: ${e.message}` : "서버 오류";
@@ -168,11 +200,22 @@ function authLevel(req, env) {
 async function handle(req, env) {
   const url = new URL(req.url);
   const p = url.pathname;
-  if (p === "/health") return jsonRes({ ok: true, version: "1.4.0" });
+  if (p === "/health") return jsonRes({ ok: true, version: "1.5.0" });
   if (p === "/" && req.method === "GET") {
     return new Response(PAGE_HTML, {
       headers: { "content-type": "text/html; charset=utf-8", "x-frame-options": "DENY", "referrer-policy": "no-referrer" },
     });
+  }
+  // 홈 화면 앱(PWA) 파일. 키 없이 열리고 비밀 값이 없다.
+  if (req.method === "GET" && p === "/manifest.webmanifest") {
+    return new Response(MANIFEST, { headers: { "content-type": "application/manifest+json; charset=utf-8", "cache-control": "max-age=3600" } });
+  }
+  if (req.method === "GET" && p === "/sw.js") {
+    return new Response(SW_JS, { headers: { "content-type": "text/javascript; charset=utf-8", "cache-control": "no-cache" } });
+  }
+  if (req.method === "GET" && Object.hasOwn(ICONS, p)) {
+    const bin = atob(ICONS[p]);
+    return new Response(Uint8Array.from(bin, (c) => c.charCodeAt(0)), { headers: { "content-type": "image/png", "cache-control": "max-age=86400" } });
   }
 
   // Claude(그리고 같은 방식의 Grok) 커넥터는 401을 받으면 OAuth 로그인을 시작하려다 "로그인을 시작할 수 없음"으로 실패한다.
@@ -186,7 +229,7 @@ async function handle(req, env) {
     if (!mcpKey || !(safeEqual(pathKey, mcpKey) || (p === "/mcp" && headerOk))) {
       return jsonRes({ error: "커넥터 주소의 키가 맞지 않습니다" }, 404);
     }
-    return handleMcp(req, env);
+    return handleMcp(req, env, url.origin);
   }
 
   const level = authLevel(req, env);
@@ -207,7 +250,9 @@ async function handle(req, env) {
   }
 
   if (req.method === "POST" && p === "/handoff") {
-    return jsonRes(await gh.saveHandoff(await req.json()));
+    const body = await req.json();
+    const r = await gh.saveHandoff(body);
+    return jsonRes({ ...r, page: pageUrl(url.origin, body.project) });
   }
 
   // 앱이 만든 블록을 그대로 받아 저장(웹 페이지가 쓴다). 블록 머리의 base로 덮어쓰기를 막는다.
@@ -219,7 +264,17 @@ async function handle(req, env) {
     if (body.base_updated == null && url.searchParams.get("force") !== "1") {
       throw new SyncError(428, "블록에 base가 없습니다. 최신본을 가져와 합친 블록이면 'base 없이 저장'을 체크하세요");
     }
-    return jsonRes(await gh.saveHandoff(body, { chain: true }));
+    const r = await gh.saveHandoff(body, { chain: true });
+    return jsonRes({ ...r, page: pageUrl(url.origin, body.project) });
+  }
+
+  if (isRead && p === "/history") {
+    return jsonRes(await historyOf(gh, url.searchParams.get("project")));
+  }
+
+  if (req.method === "POST" && p === "/restore") {
+    const r = await restoreVersion(gh, await req.json());
+    return jsonRes({ ...r, page: pageUrl(url.origin, r.path.slice(`${ROOT}handoff/`.length, -3)) });
   }
 
   if (isRead && p === "/items") {

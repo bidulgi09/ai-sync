@@ -464,7 +464,11 @@
       saved.add(text);
       handled.add(text);
       refreshBadge();
-      if (!quiet) show(`${label} (updated ${r.updated}). 다른 AI에서 "최신본 넣기"로 이어가면 돼요.`, "ok");
+      if (!quiet) {
+        const where = r.page ? `\n불러오는 곳: ${r.page}` : "";
+        const open = r.page ? [{ label: "불러오는 곳 열기", fn: () => window.open(r.page, "_blank", "noopener") }] : [];
+        show(`${label} (updated ${r.updated}). 다른 AI에서 "최신본 넣기"로 이어가면 돼요.${where}`, "ok", open);
+      }
       return true;
     }
     if (r.code === "conflict") {

@@ -45,6 +45,16 @@ export const handoffPath = (project) => `${ROOT}handoff/${sanitizeProject(projec
 export const logPath = (project, source, date = new Date()) =>
   `${ROOT}log/${sanitizeProject(project)}/${date.toISOString().replace(/[:.]/g, "-")}-${source}.md`;
 
+// 이력 파일 이름(2026-12-15T11-48-00-123Z-claude.md)에서 저장 시각과 source를 읽는다. 형식이 다르면 null.
+export function parseLogName(path) {
+  const m = /(?:^|\/)(\d{4}-\d{2}-\d{2})T(\d{2})-(\d{2})-(\d{2})-(\d{3})Z-([a-z]+)\.md$/.exec(String(path || ""));
+  return m ? { path, time: `${m[1]}T${m[2]}:${m[3]}:${m[4]}.${m[5]}Z`, source: m[6] } : null;
+}
+
+// 핸드오프를 불러오는 웹 페이지 주소. 키는 넣지 않는다(페이지가 이 브라우저에 기억한 키를 쓴다).
+export const pageUrl = (origin, project) =>
+  `${String(origin).replace(/\/+$/, "")}/?project=${encodeURIComponent(sanitizeProject(project))}`;
+
 // ---- 민감정보 차단 ----
 // 저장 전에 대표적인 비밀값/식별번호 패턴을 막는다. 완벽하지 않으니 지침의 규칙이 우선이다.
 function luhn(digits) {

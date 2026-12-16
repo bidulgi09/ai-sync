@@ -136,15 +136,17 @@ export function createGithub({ token, repo, branch = "main", userAgent = "ai-syn
     },
     // 최신 핸드오프 + 이력 로그를 커밋 하나로 저장한다.
     // chain: 붙여넣은 블록(/paste)일 때만 true. 같은 대화의 체크포인트 이어 저장을 받아 준다(handoff.mjs checkBase).
-    async saveHandoff(body, { chain = false } = {}) {
+    // message: 커밋 제목을 바꿀 때(이전 버전 되돌리기).
+    async saveHandoff(body, { chain = false, message } = {}) {
       const project = sanitizeProject(body.project);
-      const md = buildHandoff({ ...body, project });
+      const date = new Date(); // 최신본의 updated와 이력 파일 이름의 시각을 같게(이전 버전 목록에서 "지금 최신" 표시)
+      const md = buildHandoff({ ...body, project }, date);
       const path = handoffPath(project);
       const c = await guardedCommit(
         path,
         (snap) => checkBase(snap.text, body.base_updated, chain ? body.source : null),
-        { [path]: md, [logPath(project, body.source)]: md },
-        `sync: ${body.source} handoff (${project})`,
+        { [path]: md, [logPath(project, body.source, date)]: md },
+        message || `sync: ${body.source} handoff (${project})`,
       );
       return { ok: true, path, commit: c.oid, updated: parseUpdated(md) };
     },
