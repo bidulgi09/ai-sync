@@ -8,6 +8,8 @@
 
 const ROOT = "sync/";
 const SOURCES = ["claude", "gpt", "gemini", "copilot", "grok"];
+// 저장한 쪽. AI 다섯 + web(웹 페이지에서 분담을 고친 저장). AI 도구의 source 목록에는 web을 넣지 않는다.
+const WRITERS = [...SOURCES, "web"];
 const PATH_RE = /^[\p{L}\p{N}._\- \/]+$/u;
 const MAX_HANDOFF = 60_000; // 핸드오프는 요약이다. 긴 코드·문서는 files/에 따로 저장하고 경로만 적는다.
 
@@ -108,6 +110,7 @@ const SECTIONS = [
   ["summary", "상태"], // 지금 어디까지 왔는지
   ["decisions", "결정"], // 확정된 결정과 그 이유
   ["next_steps", "다음"], // 이어받는 쪽이 바로 할 일, 순서대로
+  ["tasks", "분담"], // AI별 할 일. "[ ] gemini: 할 일", 끝나면 "[x] gemini: 할 일 → 결과"
   ["open_questions", "질문"], // 미정 사항, 추측(추측이라고 표시)
   ["files", "파일"], // "경로: 한 줄 설명". 코드·문서 본문은 files/에 저장하고 여기엔 경로만
   ["prefs", "선호"], // 사용자가 직접 말한 선호·규칙
@@ -121,7 +124,7 @@ const clean = (s) => String(s).replace(/\r\n?/g, "\n").trim();
 
 function validateHandoff(body) {
   if (!body || typeof body !== "object") throw new SyncError(400, "JSON 본문이 필요합니다");
-  if (!SOURCES.includes(body.source)) throw new SyncError(400, `source는 ${SOURCES.join(", ")} 중 하나`);
+  if (!WRITERS.includes(body.source)) throw new SyncError(400, `source는 ${SOURCES.join(", ")} 중 하나`);
   if (typeof body.summary !== "string" || !body.summary.trim()) throw new SyncError(400, "summary가 필요합니다");
   if (body.context != null && typeof body.context !== "string") throw new SyncError(400, "context는 문자열");
   for (const k of ARRAY_FIELDS) {
@@ -144,7 +147,8 @@ function buildHandoff(body, date = new Date()) {
   if (prev && /^[\w:.\-]+$/.test(prev)) lines.push(`prev: ${prev}`);
   lines.push("---");
   for (const [key, title] of SECTIONS) {
-    const v = body[key];
+    let v = body[key];
+    if (key === "tasks" && Array.isArray(v)) v = v.map(normalizeTaskLine);
     if (Array.isArray(v)) {
       const items = v.map(clean).filter(Boolean);
       if (items.length) lines.push(`## ${title}`, ...items.map((x) => `- ${x.replace(/\n+/g, " / ")}`));
@@ -188,7 +192,7 @@ function checkBase(currentMd, baseUpdated, chainSource = null) {
 const TITLE_TO_KEY = Object.fromEntries(SECTIONS.map(([k, t]) => [t, k]));
 
 function parseBlock(raw) {
-  let text = String(raw || "").replace(/\r\n?/g, "\n");
+  let text = stripSettings(String(raw || "").replace(/\r\n?/g, "\n"));
   const start = text.indexOf("---\n");
   if (start < 0) throw new SyncError(400, "블록은 ---로 시작해야 합니다");
   text = text.slice(start).replace(/\n```\s*$/, "").trimEnd();
@@ -227,6 +231,242 @@ function parseBlock(raw) {
   if (extra.length) body.context = [body.context, extra.join("\n")].filter(Boolean).join("\n");
   return body;
 }
+
+// ---- 분담(AI별 할 일) ----
+// 한 줄 형식: "[ ] gemini: 경쟁 서비스 3곳 조사"  끝: "[x] gemini: ... → 결과"  취소: "[-] gemini: ..."
+// AI가 조금 다르게 써도(체크 없이, 한글 이름, ✓, ->) 읽어서 위 형식으로 고쳐 저장한다.
+const OWNER_ALIASES = {
+  claude: "claude", 클로드: "claude",
+  gpt: "gpt", chatgpt: "gpt", 챗gpt: "gpt", 지피티: "gpt", 챗지피티: "gpt", openai: "gpt",
+  gemini: "gemini", 제미나이: "gemini", 제미니: "gemini", 잼민이: "gemini",
+  copilot: "copilot", 코파일럿: "copilot", "github copilot": "copilot",
+  grok: "grok", 그록: "grok",
+};
+const ownerOf = (name) => OWNER_ALIASES[String(name || "").trim().toLowerCase()] || null;
+
+const TASK_RE = /^\s*(?:[-*]\s*)?(?:\[\s*([xX✓✔vV\-~]?)\s*\]\s*)?([^:：\s][^:：]{0,24}?)\s*[:：]\s*(.+)$/;
+
+function parseTask(line) {
+  const raw = clean(String(line || "")).replace(/\n+/g, " / ");
+  const m = TASK_RE.exec(raw);
+  const owner = m ? ownerOf(m[2]) : null;
+  const mark = m ? m[1] || "" : "";
+  const hasBox = /^\s*(?:[-*]\s*)?\[/.test(raw);
+  if (!m || (!owner && !hasBox)) {
+    const box = /^\s*(?:[-*]\s*)?\[\s*([xX✓✔vV\-~]?)\s*\]\s*(.+)$/.exec(raw);
+    return {
+      owner: null,
+      status: box ? statusOf(box[1]) : "open",
+      ...splitResult(box ? box[2] : raw),
+    };
+  }
+  return { owner: owner || null, status: statusOf(mark), ...splitResult(owner ? m[3] : `${m[2]}: ${m[3]}`) };
+}
+function statusOf(mark) {
+  if (/^[xX✓✔vV]$/.test(mark)) return "done";
+  if (/^[-~]$/.test(mark)) return "cancel";
+  return "open";
+}
+function splitResult(s) {
+  const i = s.search(/\s*(→|->|=>)\s*/);
+  if (i < 0) return { text: s.trim(), result: "" };
+  return { text: s.slice(0, i).trim(), result: s.slice(i).replace(/^\s*(→|->|=>)\s*/, "").trim() };
+}
+function formatTask(t) {
+  const box = t.status === "done" ? "[x]" : t.status === "cancel" ? "[-]" : "[ ]";
+  return `${box} ${t.owner ? `${t.owner}: ` : ""}${t.text}${t.result ? ` → ${t.result}` : ""}`;
+}
+const normalizeTaskLine = (line) => (clean(String(line || "")) ? formatTask(parseTask(line)) : "");
+// 같은 할 일인지는 담당·상태·결과를 빼고 할 일 글자만으로 본다(담당 바꾸기·완료 표시는 같은 할 일).
+const taskKey = (line) => parseTask(line).text.replace(/\s+/g, " ").toLowerCase();
+
+// 웹 페이지가 보여 줄 AI별 진행
+function taskBoard(body) {
+  const tasks = (body?.tasks || []).map((line) => ({ ...parseTask(line), key: taskKey(line) }));
+  const by = {};
+  for (const o of [...SOURCES, "none"]) by[o] = { open: 0, done: 0, cancel: 0 };
+  for (const t of tasks) by[t.owner || "none"][t.status]++;
+  return { tasks, by };
+}
+
+// 웹 페이지에서 분담 고치기: add(담당·할 일) / set(담당·상태 바꾸기) / remove
+function applyTaskOp(body, op) {
+  const tasks = [...(body.tasks || [])];
+  const find = () => {
+    const i = tasks.findIndex((l) => taskKey(l) === String(op.key || "").trim().toLowerCase());
+    if (i < 0) throw new SyncError(404, "그 할 일을 찾지 못했어요. 새로 불러온 뒤 다시 해 보세요");
+    return i;
+  };
+  const owner = op.owner == null || op.owner === "" ? undefined : op.owner === "none" ? null : ownerOf(op.owner);
+  if (owner === null && op.owner !== "none") throw new SyncError(400, "담당은 claude, gpt, gemini, copilot, grok 중 하나");
+  if (op.op === "add") {
+    const text = clean(String(op.text || "")).replace(/\n+/g, " ");
+    if (!text) throw new SyncError(400, "할 일을 적어 주세요");
+    if (text.length > 300) throw new SyncError(400, "할 일은 300자까지");
+    const t = { owner: owner ?? null, status: "open", text, result: "" };
+    if (tasks.some((l) => taskKey(l) === taskKey(formatTask(t)))) throw new SyncError(409, "같은 할 일이 이미 있어요");
+    tasks.push(formatTask(t));
+  } else if (op.op === "set") {
+    const i = find();
+    const t = parseTask(tasks[i]);
+    if (owner !== undefined) t.owner = owner;
+    if (op.text != null) {
+      const text = clean(String(op.text)).replace(/\n+/g, " ");
+      if (!text) throw new SyncError(400, "할 일을 적어 주세요");
+      if (text.length > 300) throw new SyncError(400, "할 일은 300자까지");
+      if (tasks.some((l, j) => j !== i && taskKey(l) === taskKey(formatTask({ ...t, text })))) throw new SyncError(409, "같은 할 일이 이미 있어요");
+      t.text = text;
+    }
+    if (op.status != null) {
+      if (!["open", "done", "cancel"].includes(op.status)) throw new SyncError(400, "status는 open, done, cancel");
+      t.status = op.status;
+    }
+    tasks[i] = formatTask(t);
+  } else if (op.op === "remove") {
+    tasks.splice(find(), 1);
+  } else throw new SyncError(400, "op는 add, set, remove 중 하나");
+  return { ...body, tasks };
+}
+
+// ---- 자동 합치기 ----
+// 두 AI가 같은 최신본(base)을 읽고 따로 저장하면 뒤에 저장한 쪽이 409를 받았다.
+// 이제는 base 버전(이력 log에 남아 있음)을 찾아 3방향으로 합친다: base에서 "내가" 바꾼 것만 지금 최신본에 얹는다.
+// 목록 섹션은 항목 단위, 분담은 할 일 단위(끝남이 열림보다 우선), 상태·맥락은 줄 단위로 합친다.
+function mergeList(b = [], t = [], o = []) {
+  const bs = new Set(b);
+  const os = new Set(o);
+  const removed = new Set(b.filter((x) => !os.has(x)));
+  const out = t.filter((x) => !removed.has(x));
+  for (const x of o) if (!bs.has(x) && !out.includes(x)) out.push(x);
+  return out;
+}
+function pickTask(a, b) {
+  const ta = parseTask(a);
+  const tb = parseTask(b);
+  const rank = { open: 0, cancel: 1, done: 2 };
+  if (rank[ta.status] !== rank[tb.status]) return rank[ta.status] > rank[tb.status] ? a : b;
+  if (ta.result && tb.result && ta.result !== tb.result) return formatTask({ ...tb, result: `${ta.result} / ${tb.result}` });
+  return b;
+}
+function mergeTasks(b = [], t = [], o = []) {
+  const B = new Map(b.map((l) => [taskKey(l), l]));
+  const O = new Map(o.map((l) => [taskKey(l), l]));
+  const out = new Map(t.map((l) => [taskKey(l), l]));
+  for (const k of B.keys()) if (!O.has(k)) out.delete(k);
+  for (const [k, l] of O) {
+    if (B.get(k) === l) continue;
+    const cur = out.get(k);
+    if (cur == null || cur === B.get(k) || cur === l) out.set(k, l);
+    else out.set(k, pickTask(cur, l));
+  }
+  return [...out.values()];
+}
+function mergeText(b = "", t = "", o = "") {
+  if (o === b || o === t) return t;
+  if (t === b) return o;
+  const lines = t.split("\n");
+  for (const x of o.split("\n")) if (!lines.includes(x)) lines.push(x);
+  return lines.join("\n");
+}
+function mergeBodies(base, theirs, ours) {
+  const out = { ...ours };
+  for (const [k] of SECTIONS) {
+    if (k === "summary" || k === "context") out[k] = mergeText(base[k], theirs[k], ours[k]) || undefined;
+    else if (k === "tasks") out[k] = mergeTasks(base[k], theirs[k], ours[k]);
+    else out[k] = mergeList(base[k], theirs[k], ours[k]);
+  }
+  return out;
+}
+
+// 다른 AI의 안 끝난 할 일은 지우지 못한다. 저장본에 빠져 있으면 되살린다(붙여넣기 AI가 블록을 다시 쓰다 빠뜨려도 안전).
+// 빼려면 [-](취소)로 바꾸거나 웹 페이지에서 지운다.
+function keepOthersTasks(current, incoming) {
+  if (!SOURCES.includes(incoming.source)) return { body: incoming, kept: 0 };
+  const have = new Set((incoming.tasks || []).map(taskKey));
+  const add = (current?.tasks || []).filter((l) => {
+    const t = parseTask(l);
+    return t.status === "open" && t.owner && t.owner !== incoming.source && !have.has(taskKey(l));
+  });
+  if (!add.length) return { body: incoming, kept: 0 };
+  return { body: { ...incoming, tasks: [...(incoming.tasks || []), ...add] }, kept: add.length };
+}
+
+// ---- 웹에서 바꾸는 설정(sync/settings.json) ----
+// AI가 가져가는 글(sync_pull, /latest, /export, 바로가기 복사, 확장) 끝에 "## ai-sync 설정"으로 붙는다.
+// 그래서 웹에서 바꾸면 다음에 가져올 때부터 모든 AI에 바로 적용된다(지침을 다시 붙여넣지 않아도 됨).
+// AI 도구(sync_put, PUT /item)로는 이 파일을 쓸 수 없다. 키를 가진 사용자가 웹 페이지에서만 바꾼다.
+const SETTINGS_PATH = ROOT + "settings.json";
+const CHECKPOINTS = ["매단계", "큰단계", "한도근처", "끔"];
+const AI_NAMES = { claude: "Claude", gpt: "ChatGPT", gemini: "Gemini", copilot: "Copilot", grok: "Grok" };
+const DEFAULT_SETTINGS = {
+  checkpoint: "큰단계",
+  roles: {
+    claude: "설계·구조 잡기, 검토, 긴 글·문서",
+    gpt: "초안·아이디어, 글 다듬기, 요약",
+    gemini: "웹 자료조사, 사실 확인, 최신 정보",
+    copilot: "코드 작성·수정, 커밋, PR",
+    grok: "실시간 소식, X 반응·트렌드",
+  },
+  extra: "",
+};
+const oneLine = (s, max) => clean(String(s ?? "")).replace(/\s*\n\s*/g, " ").slice(0, max);
+
+// strict=true(웹에서 저장할 때)면 이상한 값에 400, 아니면 조용히 기본값.
+function normalizeSettings(raw, { strict = false } = {}) {
+  const s = raw && typeof raw === "object" ? raw : {};
+  const bad = (m) => {
+    if (strict) throw new SyncError(400, m);
+  };
+  let checkpoint = s.checkpoint ?? DEFAULT_SETTINGS.checkpoint;
+  if (!CHECKPOINTS.includes(checkpoint)) {
+    bad(`체크포인트는 ${CHECKPOINTS.join(", ")} 중 하나`);
+    checkpoint = DEFAULT_SETTINGS.checkpoint;
+  }
+  const roles = {};
+  for (const ai of SOURCES) {
+    const v = s.roles && Object.hasOwn(s.roles, ai) ? s.roles[ai] : DEFAULT_SETTINGS.roles[ai];
+    if (typeof v !== "string") bad(`${ai} 담당은 글자로`);
+    if (typeof v === "string" && v.length > 120) bad(`${ai} 담당은 120자까지`);
+    roles[ai] = oneLine(typeof v === "string" ? v : DEFAULT_SETTINGS.roles[ai], 120);
+  }
+  let extra = typeof s.extra === "string" ? clean(s.extra) : "";
+  if (extra.length > 1000) {
+    bad("추가 지시는 1,000자까지");
+    extra = extra.slice(0, 1000);
+  }
+  const out = { checkpoint, roles, extra };
+  if (strict) assertNoSecret(JSON.stringify(out));
+  return out;
+}
+
+function renderSettings(raw) {
+  const s = normalizeSettings(raw);
+  const used = SOURCES.filter((ai) => s.roles[ai]);
+  const off = SOURCES.filter((ai) => !s.roles[ai]);
+  const lines = [
+    "## ai-sync 설정",
+    "(웹에서 정한 최신 설정. 지침의 같은 항목보다 우선. 핸드오프·블록에는 옮겨 적지 않는다.)",
+    `ai-sync 설정: 체크포인트=${s.checkpoint}`,
+    "분담 규칙:",
+    `- 일을 나눠 달라고 하면 \`분담\` 섹션에 한 줄씩 \`[ ] 담당: 할 일\`. 담당은 ${used.join(", ") || "claude"} 중 하나. 사용자가 정한 담당이 먼저, 없으면 아래 강점에 맞춘다.`,
+    "- 가져온 `분담`에 내 몫(`[ ] 내이름:`)이 있으면 그것부터 한다. 끝나면 `[x] 내이름: 할 일 → 결과 한 줄(긴 건 파일 경로)`.",
+    "- 남의 몫은 글자 그대로 둔다. 사용자가 시킬 때만 맡고 담당을 내 이름으로 바꾼다. 빼라고 하면 지우지 말고 `[-]`.",
+    "- 내 몫이 없으면 남은 일을 담당별 개수로 한 줄 알린다. 끝난 줄([x], [-])은 지우지 않고, 새로 나눌 때만 결과를 상태·결정에 옮기고 지운다.",
+    "담당(강점):",
+    ...used.map((ai) => `- ${ai}: ${s.roles[ai]}`),
+  ];
+  if (off.length) lines.push(`쓰지 않음(일을 주지 않는다): ${off.join(", ")}`);
+  if (s.extra) lines.push("추가 지시:", ...s.extra.split("\n").map((x) => x.trim()).filter(Boolean));
+  return lines.join("\n") + "\n";
+}
+
+// 가져온 글에서 설정 부분을 떼어 낸다(블록 저장, 비교할 때).
+function stripSettings(text) {
+  const s = String(text ?? "");
+  const i = s.search(/(^|\n)## ai-sync 설정[ \t]*(\n|$)/);
+  return i < 0 ? s : s.slice(0, i).replace(/\s+$/, "") + "\n";
+}
+const withSettings = (md, settings) => `${String(md || "NONE").trimEnd()}\n\n${renderSettings(settings)}`;
 
 // ---- shared/github.mjs ----
 // GitHub 저장소 읽기/쓰기. 서버(worker.js)와 명령줄 도구(sync.mjs)가 같이 쓴다.
@@ -355,19 +595,88 @@ function createGithub({ token, repo, branch = "main", userAgent = "ai-sync", fet
     },
     // 최신 핸드오프 + 이력 로그를 커밋 하나로 저장한다.
     // chain: 붙여넣은 블록(/paste)일 때만 true. 같은 대화의 체크포인트 이어 저장을 받아 준다(handoff.mjs checkBase).
+    // merge: base가 오래됐으면(그 사이 다른 AI가 저장) base 버전을 이력에서 찾아 자동으로 합친다. 못 찾으면 409.
+    // guard: 다른 AI의 안 끝난 할 일(분담)이 빠져 있으면 되살린다.
     // message: 커밋 제목을 바꿀 때(이전 버전 되돌리기).
-    async saveHandoff(body, { chain = false, message } = {}) {
+    async saveHandoff(body, { chain = false, message, merge = true, guard = true } = {}) {
       const project = sanitizeProject(body.project);
-      const date = new Date(); // 최신본의 updated와 이력 파일 이름의 시각을 같게(이전 버전 목록에서 "지금 최신" 표시)
-      const md = buildHandoff({ ...body, project }, date);
       const path = handoffPath(project);
-      const c = await guardedCommit(
-        path,
-        (snap) => checkBase(snap.text, body.base_updated, chain ? body.source : null),
-        { [path]: md, [logPath(project, body.source, date)]: md },
-        message || `sync: ${body.source} handoff (${project})`,
-      );
-      return { ok: true, path, commit: c.oid, updated: parseUpdated(md) };
+      for (let i = 0; i < RETRIES; i++) {
+        const snap = await snapshot(path);
+        let next = { ...body, project };
+        let merged = false;
+        try {
+          checkBase(snap.text, body.base_updated, chain ? body.source : null);
+        } catch (e) {
+          const base = e.status === 409 && merge && snap.text && body.base_updated !== "none" ? await this.findVersion(project, body.base_updated) : null;
+          if (!base) throw e;
+          next = { ...mergeBodies(parseBlock(base), parseBlock(snap.text), next), base_updated: parseUpdated(snap.text) };
+          merged = true;
+        }
+        let kept = 0;
+        if (guard && snap.text) ({ body: next, kept } = keepOthersTasks(parseBlock(snap.text), next));
+        const date = new Date(); // 최신본의 updated와 이력 파일 이름의 시각을 같게(이전 버전 목록에서 "지금 최신" 표시)
+        const md = buildHandoff(next, date);
+        try {
+          const c = await commit(
+            { [path]: md, [logPath(project, next.source, date)]: md },
+            (message || `sync: ${next.source} handoff (${project})`) + (merged ? " (자동 합침)" : ""),
+            snap.head,
+          );
+          return { ok: true, path, commit: c.oid, updated: parseUpdated(md), merged, kept };
+        } catch (e) {
+          if (!e.stale) throw e;
+        }
+      }
+      throw new SyncError(409, "저장소가 계속 바뀌는 중입니다. 잠시 뒤 다시 시도하세요");
+    },
+    // 이력(log)에서 updated가 그 값인 버전을 찾는다. 이력 파일 이름의 시각은 updated와 같다(옛 저장은 몇 ms 다를 수 있음).
+    async findVersion(project, updated) {
+      const want = Date.parse(updated);
+      if (!updated || Number.isNaN(want)) return null;
+      const items = (await this.list(`${ROOT}log/${sanitizeProject(project)}`))
+        .map((f) => (f.type === "file" ? parseLogName(f.path) : null))
+        .filter((x) => x && Math.abs(Date.parse(x.time) - want) < 3000)
+        .sort((a, b) => Math.abs(Date.parse(a.time) - want) - Math.abs(Date.parse(b.time) - want))
+        .slice(0, 3);
+      for (const it of items) {
+        const f = await this.read(it.path);
+        if (f && parseUpdated(f.content) === updated) return f.content;
+      }
+      return null;
+    },
+    // 웹 페이지에서 분담을 고칠 때: 지금 최신본에 바로 적용한다(base 없이, 브랜치가 움직이면 다시 시도).
+    async editHandoff(project, change, message) {
+      const p = sanitizeProject(project);
+      const path = handoffPath(p);
+      for (let i = 0; i < RETRIES; i++) {
+        const snap = await snapshot(path);
+        const cur = snap.text ? parseBlock(snap.text) : { summary: "웹 페이지에서 분담 시작" };
+        const next = { ...change(cur), source: "web", project: p, base_updated: snap.text ? parseUpdated(snap.text) : undefined };
+        const date = new Date();
+        const md = buildHandoff(next, date);
+        try {
+          const c = await commit({ [path]: md, [logPath(p, "web", date)]: md }, message || `sync: web edit (${p})`, snap.head);
+          return { ok: true, path, commit: c.oid, updated: parseUpdated(md), content: md };
+        } catch (e) {
+          if (!e.stale) throw e;
+        }
+      }
+      throw new SyncError(409, "저장소가 계속 바뀌는 중입니다. 잠시 뒤 다시 시도하세요");
+    },
+    async readSettings() {
+      const f = await this.read(SETTINGS_PATH).catch(() => null);
+      if (!f) return normalizeSettings(null);
+      try {
+        return normalizeSettings(JSON.parse(f.content));
+      } catch {
+        return normalizeSettings(null);
+      }
+    },
+    async saveSettings(raw) {
+      const s = normalizeSettings(raw, { strict: true });
+      const c = await guardedCommit(SETTINGS_PATH, () => {}, { [SETTINGS_PATH]: JSON.stringify(s, null, 2) + "\n" }, "sync: settings (web)");
+      return { ok: true, commit: c.oid, settings: s };
     },
     // 파일 저장. 이미 있으면 overwrite가 true일 때만.
     async putFile(rawPath, content, { overwrite = false, message } = {}) {
@@ -377,6 +686,7 @@ function createGithub({ token, repo, branch = "main", userAgent = "ai-sync", fet
       if (path.startsWith(ROOT + "handoff/") || path.startsWith(ROOT + "log/")) {
         throw new SyncError(400, "handoff/와 log/는 핸드오프 저장으로만 씁니다");
       }
+      if (path === SETTINGS_PATH) throw new SyncError(403, "설정은 웹 페이지에서만 바꿉니다");
       assertNoSecret(content);
       let created = true;
       const c = await guardedCommit(
@@ -407,6 +717,66 @@ const ICONS = {
   "/icon-512.png": "iVBORw0KGgoAAAANSUhEUgAAAgAAAAIACAMAAADDpiTIAAAAYFBMVEX////+///+/v/9/v/9/f/8/f/7/P/19/7i6PvG0veou/ONpvB0kuxcgOlMc+c4ZOQxXuMwXuMwXeQwXeMvXeMvXOMuXOMuW+MtW+MsW+MqWeMnVuIkVOIiUuEfUOEdT+HWlOkUAAAZG0lEQVR42u2da5uquBKFI/f75RAQQwL//1+eBLTb7q09ggqJrPXhPGOfPbNb6k1VpUhVSAvtWgSPAABAAAACABAAgAAABAAgAAABAAgAQAAAAgAQAIAAAAQAIAAAAQAIAEAAAAIAEACAAAAEACAAAAEACABAAAACABAAgAAABAAgAAABAAgAQAAAAgAQAIAAAAQAIAAAAQAIAEAAAAIAEACAAAAEACAAAAEACABAAAACABAAgAAABAAgAAABAAgAQAAAAgAQAIAAAAQAIAAAAQAIAEAAAAIAEACAAAAEACAAAAEACABAAAACABAAgAAABAAgAAABAAgAQAAAAgAQAIAAAADAIwAAEACAAAAEACAAAAEACABAAAACABAAgAAABAAgAAABAAgAQAAAAgAQAIAAAAQAIAAAAQAIAEAAAAIAEACAAAAEACAAAAEACABAAAACABqqkaIVrUbJf1CfAcAe7E6roqS0ZlJcfImrzzWlZaFYAACfaHppedqwTohh4JznUumV1Gf542EQomMNVRwAgA+yfVnL9T6ILs/SJI7DMPSlyJXUZ/njOE7SLO/kH+WsLndBAfl04xcV433f5dLyyu5XRj84tjPKdg4/WJAgJGne9T1nym0AAFMl1zCTi7lIkyi8WN52PM91HUvq2gOoz47rep5jXzgIoyQt5L/OpP8AAAYu/bLtepGncRhMFnU8ZXfyn1IkeM70z0EYp7nou7b8WEfwkQA0lVr6bXYxvjToA5b/xYEE5gJB1ipHUDUAwAhRaf0+T6PAUy7fc2fb/ooC11MhwQuiNO8lAxQAaB/3q5b3eRKNS999xvjfEIyeIIiSvOdtVQMAfXWsqq4/pqP1bc8+kBfpYI+OQPqBY99V1REA6Bn5i5MQWays77xi6f92BCoxDOJMiFPRAAAN93xsoEnoKVO93PoXBuR/2AsTOrDP2Rl+CABU+v58XPyuTd4o2x3dQC4jAQUA2qiqeZ9FvnL9B/JmHVQo8KOs5zLfBAB6mF90aeS9e/H/dANelHbiExAwHoC6FDwNle+3yGqyVCQIUy7MzwUMB6CRsV+Z33q/7/8dCSyFgMwFGgCwnQomY796w0M2kHpvJHMBVgCArYL/qc9l7Lc2Mf+IgCVzgbw/VQBgi+BPRRvLzN8lG0r+5X7cCloDgNW9fyfSYGPznxEIUtEVAGDdwk89qOC/Zub/144gyoaaAoA1lz+X3t+xiRaSOagfc0OdADF0+YcaeP8fcSA01AkQU5e/Dt7/Rxww1AkYB0BT9Wr5O0QzOcoJ9OaVhUwDoGJ9otvy/3YCSc8qAPBW98+rSKvo/ysTiCpeAIA3uv8hC7Rc/l9OIMgGs8KASQDQVkj37xGN5ckwIFoKAN4S/rsu0jD7+ycXjLquAgDvCP95qLH7vwoDYW5QImAMAMWQBrpmf79zwSAdCgDw2vSPDmr3R4gZBPjJYEozoRkA1C2PCbGJIZK/aMzbGgC8MP2PDAj/PxKByJDNgAkAVEza3yNGyZMEGFEVNACAspPp/zvsb33pLQSEeVcCAP3sf1ADIDzXdq4qCo5jq5851mF3BBAD7B+8yv5Xsz+U/C9doaAweBUBgQEEkL3Y/zzrQW7S/GkaWJpm+VmZ/DBOD/OnjeZzUyXMIoDswf6W442+3Q+jWJqdiWHohZoIeFYnP/TDIJhEIT4PlDp4z3sCEwjQG4DqBfa/TPhQ855YP0izt+NE0KpqvqTGxRYlbSUKQ8++Jks9PWFkJKACAIv3/+xZ+x9G6/vS+OPEt6YqqvqPEl1Tyz/QTLPl4tETuM/1nCkCGAUAC+u/rXgu/7cn6yd5N8yZ+ThNlxy6PJkYsJ/bC4i2AQAL7f9M/Wds5Pek9UXfNQWdOdjnSItGzRkcZ448M3ZAVYR0JkBjACh/wv7WNMojk9anS4/oNBWVDExTh5ZnA5IATgHAfBVDvNj+yvxy8VdD9+R4R5kedkM1uoHFCHgk1vjtMNHX/gnxDovN70fjOK8XvJGrx+FjagDNQgQOHkn0JUBXAEqe+vayBz527OaCv2yg37GquMiXdyJbtp/yEgDMiv9d7i87/ueM5pe+/6Wv42sZCUYEFv5Oft49lgesPnxMTwCaUxcuWm62rUY2DOz1oxybgg1qHIVtL3JKYXf671+pLlshGgAg10G/bAMwNmn27D2TPBs1kGZhU6rcCvT/URFsyob3LIkZAJgSwEXeP0g5L9+2hpqSczWVwllCwJ+J4Ljj7LIoIGFf7h6Akmf+gozbI258EvStQZRScYrdBXRarp/dTQRpxXqZZYYSLGvtLaOGADSsDuYvMsciYTq0b3/zUrVDGi4YTOWQoGbNncDfF1PV2ZOOoq/2DsCiBMCVy5/xYoVJ7seCM+kE3JekAWPgP00D7lXp2iGp2DsART8/AZi6MtuVHp10Akt6VNXqLm4H/q8B946X8p0DQLvMn3sUQzXkVaJY7SKHYyGq+W2KluNnV9UAdbPNJfBfYLKIn7Nm3wDUfHYFwFt/MsM0p8KbXQ3g9aWwNN5s8/t1MwBY8grI26IpfxpVMPs3HXP8pmq6vv0O/D8LRiuXAjUDYEEAcEiYiw3etRQiD2dGgTEIFGPgv32zjfIR+wZgdgBQTVicbfKmpWR8bsOaMrDg0vW7t2+22eDNsV4AzA4AMnwmw1aTems6JDNbVl0Sp3+cM9s7ALMDgKMasYvNrnE7FqppfVYYGL+d69z9PsnKZQC9AKjEvAAg7b/xKIZiSOcSYP8RNdavA2kFQCWS2fbvNz5qU/Sp/7K5RZYlk8R6twAcT20wp8aug/1fS8AGZQCdACj6WRmgHvZ/KQE2Cf532i0ADcv9GZ36tib2PxPwkvE1G5QBNAKg7KMZGYDt6GL/iYCX3F2wawDkFnBGP67l6nTUWp1gekVD+RYdBNoAUMw6BaDZUfuFZ9huANDvFYBKpI4740lFerVaFMMrxlhtUAbQBgA65yWAarmlR50AOFLxgkFGjrVbAKQDeHwr5ZCgYJqNYaxZETy7GdyiDKALAHRGI4g6YCu067UrxKKjzABgcgB8hgPQtNfy+URwg+MgugBQztgCuCTqtey0nFfI0KQMoAcAdZd5j85olAkAZVpO3GgYfS4N8LZAm+jhPR92AJbrpULTVutSpE8NGNxkkgTRYuk8/hZA63Ebzww1GUPA2m1BmgAw47nJAMD0HbnUtOyZILBFHUgHAI4n+ug5AGv9zpm5u5nlA0bVcZBdJoHqIJDzAQHg2SCwSRlADwDCw2PbJ+cQnLSeuih/uVNwWBgEbDVVdIcAyD2g/+Ae0CXa7gCudgJLiwGblAE0AOBxr7nNE5opysOFBLjqFdf+AGhY4RPvkfM0B8fLTAAg85yDMWUAHQDI7zVK3SiUGXAfY7FwwNVeAZAE3GuV/GeXlHcG3MbYdLMOt25cBtBhF9A03XCzWdqwLeCzW8EtjoPo8jKoaPmQJ9Ff0/mVA2BGXMc683z7tmUAfY6ElWpgyjiW+3Y6YIwDuO8CbM8BAH8snKq6PznBmAzgbhYwYW3/OehiCw+nVXdwU9b30gF18UbZGqLy91Un4+0lJIj/2h9sVOXQbUbQnXTgsMmLkidqAdfFzfG8exClp17dgX24f9JpgxxQx0GRl3TgujqgqmTGOADlAr7KgbZnjbeXFL1oJdwxufe2cKMkR8th0f+mAxuMznhGlxec1uj6Q3V1EVM3ATT0fhPZJsdB9L0xRKUD36PUXBLQ09EcANQRB+K6Z9cvYb5cXXS830a4TR1I51vDroYpepYxe8CvneB0c1FSDVzCfP3/3Bkspc66IAn8nQ5Ul3Rg9dEpT8LbZeOdhYM4FfQ3GzcHS21UBtD+9vBxoDLPEta0RqlhSdb3rLxxcdXtwVLbHAfRH4CRgYYLw+wvf2t1bdnt33ocKeJqctiBGPE066o1Tn9cW3aLAACwJ0kCgl8EbPWuAwBsQwDPf80aBwA7J2CrUhcA2Ehl95OAjepAAGBLAq6mymwxJRYAbLxN6Oj36+Gt6kAAYENR9n1uwNlgSiwA2JyA9ouAzZpeAMCWahQB7obHQQDA5gTwaDwistmZVwCwMQHnIyJbTIkFADrofERkqzIAANheigDLswDAnglwyVZtDwBAA5V96m/V+AYA9PABabhR3xMA0EIVz+sTANixarbRXwwAdCkIAAAIAEAAAAIAEACAAAAEACAAAAEACABAAAACABAAgAAABAAgAAABAAgAQAAAAgAQAIAAAGQUAA0e/b4BYDWe/Y4BONU5r/Dw9wtA04WpWTdAAICX2p/lvp/2JR7/XgHocp+4CXzAXgGoRGp5FgEBOwaAOJarCDjCBDsEoOjV7cojARQFgT0CMF2vbTkk4igJ7TIEXA1IBQH7A4Dyy9W66lLwlsIM+wKgOf0vuFycpwhgIGBnALDcJ9bXZUkR7VAW3hUAdZf5lvV9XVaYdygK7gmAsQxwfWFaAAJ2BkDy4+5cRQBHUXA/AJzLACAAAHxfnBukPQjYCwDfZYArAvy/CPiwy6MBQHjj9vS7BHzc9fF7B6BheUDsXwDIrNC/dUioqWjX8yxhhhHQsCTre1ZWRwBwA4DvOtAPAv45IEArJkSehC7Z5l7VZ0odxAuTfBCnggKA3xEg9Rzyr6RT+EGADPy8l9b35TbBis06PCLzXEtGOT9KqoE3ZQ0AfpQBftSBvnV9REQ+tK5v0yhQ+YEjdwn0ZNDZkeOJBsR1VaITRGnXd/qmA1sA0Cf/5IBXBNBGBv5KPrQsVtZ3XGuMD4kwaCdwKXVZrvrfMM5EzyoKAO6VAb4JcEjM2+IS+OUDtC6bhFAYVC0uxdc+x/bUvaBhUvSi1TEUbBICojsegJCDOiIy5EnkK6t/bxUOlp9xY94aU5751uE7vT2HglMv04EGANwqA1yXhaN4Cvy/f2yOCyi/r4W/cO2MDGQyslG90oFNtoHh7STwazNwDvw/goO11c2KC75gl1+97v7Kb+RPnDDONUsHyAb2v1kGuCoIeNZNz2DMTvBekmMrv+drlg5oCMCd/NDa6m7NJV/QuvMF9UsH1gdAtQU5ZL6McQF/7HK+dobndOC4UwDIEgBMyQJuZgB30gENXBrRbIH86QIiE84MFH3039/vnA5oENQMAuDgeAbUAijPPOfwwNdxPOIXewSAir/KAH/JJaEJADz69fRIaojGT+gGAanu1aBSZjiPfTtV3NTgHffqANw+DvKYnENw0ruVsGlPweGxFNc9hDq839oCgCVlAEO2gjMSHE1ecK4OwPiiZCkAluOlOo8Xq9RZl8e+nGPpccRhdQCWlgEuyyZg+gaBpmXBo19OF2e2PgB3j4OYHwRmBABtKttE44d0u4rmabsTkDsAz7UermrpAfLqAJSPFMr+DgJUz5dCDaMPB4CD5WlyznmDJDB8JgSMY2X0HDGp0HZnlLX1+BLrA9A9CYB8eFoOGCyG5HHX5hBddjNkdT/5RBngkgb4mdCOgEJk/qMJgCpqd5oUtQ0EQKUBhW7j5mtWBI9vb6UD0OWU+9oALD0O8isIhIJq1SdyVK+4vMfTGH3eam0AAHkaAH02Ud8JwJy9jeto4wBWB2CaEvsCArRKBGclgHqdbFkdgOElAExthDrZ/+EEUL3QyDq6VwCeLgNczlQ5vjZDZYo+9R3b0EKGqQAQm+hCgLL/jBMOmp1vXxmAcUqs/QoAxpEiOhAw2t+Zk77EOp1tXRuAF5QB9CJgrv0dK2h1GnWwMgA/p8R+AAFz7S/jn16TDlYG4O8ygOXa1lwCtt0LFMNs+4d6TbpYHYDk7vMa++bIXAK2vHfoKPd/8+xvOb5GW8ANALhbBji3yqTxvD3COFiKbvReoKZy/z8vpdXvQJMWAIzNcm6Y5FzM3SVaclfN2Sbb6pLxaEb95/ISQLO3WCsDcKMMcG6Xjcd22UImiY41MxUM8y3eDhciD2e+1tAvAKwPwO/jIJeG+bbvGjU7ZUGp2CNBNqw9d6WphiyY/5vqd6J1XQB+lQEuIzPynn/NVq7nlwo9mQr2bNXcumK9TP9m2l/DALAlAN9d8uJ6aA6dHwSUI44qsd5u4FiIKiJzX2vrGADWBqC6TIm17o/NKvpk9vtCmQrKMNCu5ASqVrl/d249yyOJhvMNVgZgqgP9PSmnWnJw3CVuzPgaTuBYcBa7899oqVMAGna1rQyAWt3ef8zKalgdzD81JMNGmK7gBOTyT0My/1ibQ4Jax36GdQFQQ7T/e1peyWccsL1eYm58EvStUZZScZLLf/6RFnWUmevYzrAuAGUfPjIvc94Jq+tcMEg5f9/4tabkPA3IkkONmjYzrF4HYHHCHhiRVy3sH5OBOcx6VrwFgaZgfRaSRedZNE0A1gegEQ8NyWxOC/uHbJt4UT68AQFp/iGPPPU3LJpu1J0aAKCC6GPrgHa5v+z4uPyX/Dgfutde2lVX3ZDHPln6O/l5p+l4K6LnryUTwdS3l50ccUcE1KVdL9oUHquKi9H8y04zWrafcl2HW+kKwJQIHpY98PG2nkyIU/ECN1AXJyEydYGBuwzIg7YJoNYAPNVBoBDwwqQanr2sR11eM1RJ6C02v+6TrfQFoKX8iVESlju9YxZP3NAw3lkopquLFptfbQB0Hm+pMQBNK54ZJjLe0qHu7pMMNMXcXtIjLRpp/Xxc/I57IE/YX+g821BjABQB4VN9ZF+vm7uBs6qgD9qhoUXF+NBNdxZeX120rJFZ69mWOgPQUjVV9KlOwoM7MRCnhRgEa6qiqv8wR1PLP9Aw+UeLNJ6s/8Tinw6r5Ezr+cZaA9BW3bMEqGxg3LwFEoKc9YPoWEvLoqIyPfxSJT8WJW1ZJ4ae5dL4wbihdJ9sYVD27/S+71BvANryBQSM/bjjOvbDKE6zXK7woRdConBWJz/0g/QQeZbG0bjy5ebNebqBZbS/5tOtNQfgRQSMjsCbYrnrh2EcJ2kqUTgrkx+SOA5Df6r02J77iu4lE+yvPQCvI2D0BO71tdX+l66qtp7rvKh1zQj76w+AIiB8FQGjb1cYeK7tXKHgOLb6mWMdXvf3yPzfAPsbAMDLCbjq1L/oDf9xQ+xvAgBtxUT0FgLeKFX/YSbcd24CAC1VNUHXMsf8qmFNtEZcdm0EAG3d8pi8aLLICpK/aMzbugUAr6sKU9WI7Zphf1c1rVNDbro2BIBxFENgBgEuCVJT7rk2CIC24HIzoH8iIMN/mHNj7G8QAG3VdRF5wZzZt0q1KXZd1QKA92wG5rfkrr378xND0n8DATg35esbBqYe1appAcD7EgHVl+3qmv2RqDIo/JsIwHkyg45OwHLXn1OxQwBkGBj7sxwNs78w681y/0YCIMNAx2PdnIBa/jHvCvOepoEAtLQeljZpvi/6h9lQ0xYArOkEHE1eDtiOqcvfWABGJxARLeKAakGJDF3+5gKgnIBQsxpcDbx/kApDl7/JALQ1Fe3yjt3Xmd+PW0HrFgBsUBM49Wpkg7XZltCx1DiK/lQZ/BBNBkDGAdarVMDeBAGVg0ZqII3Rj9BsANqm6vo0VJnYYV3rH1T+GaZ9Z17p56MAkKlAKbhCYNUdwdh8HqZclLXpz894AGQqUIsujbwn23jn7PvV+Iko7URdmf/0PgAAhQDvxyEuzvsjwTh2wJexn3+C+T8EADV8rOvzaZSH/e7FT4I4l7GffsaT+xAAVC7ABjrO87DelQ2M/2EvTOjAzI/9HweAGuWoxnmNbsB5PQNfN9uo4WPN5zy1DwJgHOjX9cc0CsYWb/tl+cDBHlvLgyg9St9fHT/pmX0UACoSVC3v8yR6zYSPaelPE0aiHzfbAACdE0Im+lz6AY88O+vhPFXCk2s/7wX7lMTvwwEYxzsyMbTZedQPcReMe7Ecb3rNFIRx1g7S+lXzic/qIwFQDNCyVXP+LvOezrM/HuDAupojMk6WEn3XlrT50Af1qQBMO8NqmviWnAc/jad3PM9VJPxkQX12XNfzvk4Z+WGUTLPlqrL+4If0yQC0l5mPfd/laaKGQPnXub1jO6Ns53q/4KshUkmad30/Z7okANAYArmGGZeLucuzaRpY+HMy1DQvKpymh2V5J/8oZ9J/fLrxdwLAhQK5mNVEwGHgnKvhcOmV1Gf542FQ0wOV29iD7XcFwBmDZpwISms1HpKLL3H1uabjBNGm2dUj2RcAVyQoFmg1iiqr78zuewcAAgAQAIAAAADAIwAAEACAAAAEACAAAAEACABAAAACABAAgAAABAAgAAABAAgAQAAAAgAQAIAAAAQAIAAAAQAIAEAAAAIAEACAAAAEACAAAAEACABAAAACABAAgAAABAAgAAABAAgAQAAAAgAQAIAAAAQAIAAAAQAIAEAAAAIAEACAAAAEACAAAAEACABAAAACABAAgAAABAAgAAABAAgAQAAAAgAQAIAAAAQAIAAAAQAIAEAAAAIAEACAAAAEACAAAAEACABAAAACABAAgAAABAAgAAAA8AgAAAQAIAAAAQAIAEAAAAIAEACAAAAEACAAAAEACABAAAACABAAgAAABAAgAAABAAgAQAAAAgAQAIAAAAQAIAAAAQAIAECG6P/j6VQFcq2ipwAAAABJRU5ErkJggg==",
   "/apple-touch-icon.png": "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",
 };
+
+// ---- server/templates.mjs ----
+// 자동 생성 파일(node tools/build.mjs). 지침 원본은 각 AI 폴더의 파일이다. 직접 고치지 않는다.
+// 웹 페이지 '지침 만들기'가 이 글에서 ai-sync 주소·체크포인트 줄을 채워 보여 준다. 키는 들어가지 않는다.
+const TEMPLATES = [
+ {
+  "id": "chatgpt",
+  "name": "ChatGPT",
+  "file": "gpt/paste-instructions.md",
+  "kind": "paste",
+  "limit": 1500,
+  "how": "ChatGPT → 설정 → 맞춤 설정(또는 프로젝트 지침)에 붙여넣고 저장",
+  "text": "# ChatGPT 붙여넣기용 지침 (개인 계정: 프로젝트 지침 또는 설정 > 맞춤 설정에 붙여넣기)\n\n\"싱크\", \"넘겨\", \"핸드오프\", \"가져와\", \"이어서 해줘\"라고 하면 아래를 따른다. project를 말하지 않았으면 default.\n\nai-sync 주소: https://여기에-내-Worker-주소\n(한 번만 내 Worker 주소로 고쳐 둔다. 키는 절대 적지 않는다. 아직 \"여기에\"로 되어 있으면 아래 \"불러오는 곳\" 줄은 쓰지 않는다.)\n\n웹 설정: 가져온 글 끝 `## ai-sync 설정`(체크포인트·분담·담당)이 이 지침보다 우선. 블록엔 옮겨 적지 않는다. `분담`의 내 몫만 하고 남의 몫은 그대로.\n\n미리 저장(체크포인트)\n체크포인트: 큰단계\n(기본값. 붙여넣은 글에 `ai-sync 설정: 체크포인트=...`가 있거나 대화에서 바꾸라고 하면 그걸 따른다.)\n- 때: 매단계=작업 하나 끝날 때마다 / 큰단계=큰 덩어리(기능·문서 한 부분·조사 한 주제) 끝날 때마다 / 한도근처=길어진 신호 때만 / 끔=넘기라고 할 때만.\n- 길어진 신호(끔 말고 늘): 답이 30번쯤 오감, 긴 코드·파일을 여러 번 주고받음, 앞 내용이 흐릿함. 남은 토큰은 정확히 모르니 넉넉히 일찍. 이때는 \"대화가 길어졌어요. 이 블록을 저장하고 새 대화에서 이어가세요\" 한 줄.\n- 방법: 답 끝에 \"체크포인트\" 한 줄과 넘기기 블록. base는 이 대화에서 처음 가져온 updated를 계속 쓴다. 블록은 누적이라 마지막 것만 저장하면 된다.\n\n가져오기: 사용자가 `---`와 `source:`로 시작하는 블록을 붙여넣으면 `updated:` 값을 기억하고, source와 `다음`만 2~3줄로 알린 뒤 `다음` 첫 항목부터 이어서 작업한다. 블록에 없는 내용은 지어내지 않는다.\n\n넘기기: 아래 블록 하나만 코드 블록으로 출력하고, 앞뒤에는 \"복사해서 ai-sync 페이지 2번 칸에 붙여넣고 저장하세요\" 한 줄과, 블록 뒤에 \"불러오는 곳: <ai-sync 주소>/?project=<프로젝트>\" 한 줄만 쓴다(저장·불러오기 모두 이 링크에서).\n```\n---\nsource: gpt\nproject: <프로젝트>\nbase: <가져온 블록의 updated, 없었으면 none>\n---\n## 상태\n## 결정\n## 다음\n## 분담\n## 질문\n## 파일\n## 선호\n## 출처\n## 맥락\n```\n- 빈 섹션은 지운다. 목록은 \"- \" 한 줄씩. `updated:` 줄은 쓰지 않는다.\n- 누적 상태: 가져온 블록에서 유효한 항목은 그대로 옮기고 끝난 일은 상태·결정에 반영한다.\n- 인사·잡담·과정 설명 금지. 짧은 명사형 구절. 이름·숫자·경로·명령어·오류 메시지·URL은 원문 그대로.\n- 코드·긴 문서는 넣지 않고 `파일`에 경로만. 확인 안 된 내용은 \"추측:\"을 붙여 `질문`에.\n- 비밀번호, API 키, 토큰, 주민번호·카드번호, 건강 같은 민감 정보는 넣지 않는다.\n- 사용자가 \"저장 안 됨 (409)\"라고 하면 새 최신본을 받아 다시 합친다.\n"
+ },
+ {
+  "id": "claude",
+  "name": "Claude",
+  "file": "claude/skills/ai-sync/SKILL.md",
+  "kind": "zip",
+  "download": "ai-sync-claude-skill.zip",
+  "zipPath": "ai-sync/SKILL.md",
+  "how": "zip을 받아 Claude → Customize → Skills → + → Upload a skill (커넥터는 따로 연결)",
+  "text": "---\nname: ai-sync\ndescription: ChatGPT, Gemini, GitHub Copilot, Grok과 작업을 주고받는 동기화(핸드오프). 사용자가 \"싱크\", \"핸드오프\", \"넘겨\", \"가져와\", \"이어서 해줘\"라고 하거나 다른 AI가 하던 작업을 이어받거나 넘길 때 사용한다. ai-sync 커넥터 도구(sync_pull, sync_push, sync_get, sync_put, sync_list)를 쓴다.\n---\n\n# ai-sync (Claude용)\n\nai-sync 커넥터가 켜져 있어야 한다. 도구가 안 보이면 \"대화의 + > 커넥터에서 ai-sync를 켜 주세요\" 한 줄로 알리고 멈춘다. project를 말하지 않았으면 `default`.\n\n웹 설정: 가져온 글 끝의 `## ai-sync 설정`은 사용자가 ai-sync 웹 페이지에서 정한 최신 설정(체크포인트·분담 규칙·AI별 담당·추가 지시)이다. 이 지침의 같은 항목보다 우선해 따르고, 핸드오프·블록에는 옮겨 적지 않는다. 분담(`[ ] gemini: 할 일`)에 내 몫이 있으면 그것만 하고 남의 몫은 글자 그대로 둔다.\n\n## 미리 저장 (체크포인트)\n체크포인트: 큰단계\n(기본값이다. 받은 글에 `ai-sync 설정: 체크포인트=...` 줄이 있으면 그것을, 대화에서 \"체크포인트 매단계\"처럼 말하면 그 대화에서는 그것을 따른다. 여러 개면 맨 위 것. 바꾸는 곳은 ai-sync 웹 페이지 설정.)\n- 때: 매단계=의미 있는 작업(파일 수정·결정·조사 결과) 하나 끝날 때마다 / 큰단계=큰 덩어리(기능 하나·문서 한 부분·조사 한 주제) 끝날 때마다 / 한도근처=길어진 신호가 보일 때만 / 끔=넘기라고 할 때만.\n- 길어진 신호(끔 말고는 늘 적용): 답이 30번쯤 오감, 긴 코드·파일·로그를 여러 번 주고받음, 앞 내용이 흐릿함, 화면에 대화 길이·한도 경고가 뜸. 남은 토큰은 정확히 알 수 없으니 넉넉히 일찍 저장하고 \"대화가 길어져 저장했어요. 새 대화에서 '싱크 가져와'로 이어가세요\" 한 줄을 말한다.\n- 방법: \"넘기기\"와 같이 최신본과 합쳐 `sync_push`. 사용자에게는 \"체크포인트 저장함\" 한 줄과 결과의 `불러오는 곳:` 줄만 말하고, 돌려받은 updated를 다음 base_updated로 쓴다.\n\n## 가져오기\n1. `sync_pull`(project). `NONE`으로 시작하면 \"넘어온 작업 없음\" 한 줄로 알린다(뒤에 붙은 `## ai-sync 설정`은 기억해 둔다).\n2. 본문의 `updated:` 값을 기억한다(넘길 때 base_updated).\n3. source와 `다음` 항목만 2~3줄로 알리고, `다음` 첫 항목부터 바로 이어서 작업한다. 핸드오프 전체를 다시 읽어주지 않는다.\n4. `파일`의 경로는 지금 필요한 것만 `sync_get`으로 읽는다.\n\n## 넘기기\n1. 이번 대화에서 아직 가져오지 않았으면 먼저 `sync_pull`. 없었으면 base_updated는 `none`.\n2. 최신본과 이번 작업을 아래 규칙대로 합쳐 `sync_push`. 저장할 내용을 한두 줄로 먼저 알린다.\n3. 오류 409면 다시 `sync_pull`해서 합친 뒤 한 번만 다시 보낸다.\n4. 코드·긴 문서는 `sync_put`으로 `files/<project>/<이름>`에 저장하고 files에 경로만 적는다. 이미 있으면 사용자에게 묻고 overwrite=true.\n5. 끝나면 결과의 `불러오는 곳:` 줄을 링크 그대로 보여 주고, \"다른 AI에서 '싱크 가져와'라고 하면 이어집니다\" 한 줄만 더 말한다.\n6. 사용자가 다른 AI(Gemini 앱 등)에서 만든 `---`로 시작하는 블록을 붙여넣고 저장하라고 하면, 섹션을 같은 필드로 그대로 옮겨(상태→summary, 결정→decisions, 다음→next_steps, 분담→tasks, 질문→open_questions, 파일→files, 선호→prefs, 출처→refs, 맥락→context) 저장한다. source는 블록의 source, base_updated는 블록의 base로 보낸다. 내용을 고치거나 보태지 않는다.\n\n## 작성 규칙 (토큰은 아끼고 데이터는 빠짐없이)\n- 받는 AI가 이 핸드오프 하나로 대화 없이 이어가게 한다. 인사·잡담·사과·과정 설명은 넣지 않는다.\n- 누적 상태다. 최신본에서 아직 유효한 항목은 그대로 옮기고, 끝난 일은 summary·decisions에 반영해 지운다.\n- 짧은 명사형 구절, 항목당 한 줄, 반복·수식어 금지. 이름·숫자·버전·경로·명령어·오류 메시지·URL은 원문 그대로.\n- 필드: summary(필수, 1~3줄) / decisions / next_steps(순서대로, 구체적으로) / tasks(분담: `[ ] 담당: 할 일`, 끝나면 `[x] 담당: 할 일 → 결과`) / open_questions(추측은 \"추측:\") / files / prefs(사용자가 직접 말한 것만) / refs(확인한 출처) / context. 빈 필드는 보내지 않는다.\n- 사용자가 말하지 않았거나 확인하지 않은 내용을 사실처럼 쓰지 않는다. \"완료\"는 실제로 확인한 것만.\n- 비밀번호, API 키, 토큰, 주민번호·카드번호, 건강 같은 민감 정보는 넣지 않는다(서버도 대표 패턴을 거부한다).\n"
+ },
+ {
+  "id": "gemini",
+  "name": "Gemini",
+  "file": "gemini/app-skill/ai-sync/SKILL.md",
+  "kind": "file",
+  "download": "SKILL.md",
+  "how": "SKILL.md를 받아 Gemini → 스킬 → 새 스킬에 올리고 Drive 파일 ai-sync-latest.md를 붙이기",
+  "text": "---\nname: ai-sync\ndescription: Claude, ChatGPT, GitHub Copilot, Grok과 작업을 주고받는 동기화(핸드오프). 사용자가 \"싱크\", \"핸드오프\", \"넘겨\", \"가져와\", \"이어서 해줘\"라고 하거나 `---`와 `source:`로 시작하는 핸드오프 블록을 붙여넣으면 사용한다.\n---\n\n# ai-sync (Gemini 앱용)\n\nGemini 앱 스킬은 인터넷에 접속할 수 없다. 그래서 읽기는 이 스킬에 연결된 Google Drive 파일 `ai-sync-latest.md`(5분마다 자동 갱신되는 최신 핸드오프 모음)로, 저장은 사용자가 블록을 ai-sync 웹 페이지에 붙여넣는 방식으로 한다.\nproject를 말하지 않았으면 `default`.\n\nai-sync 주소: https://여기에-내-Worker-주소\n(한 번만 내 Worker 주소로 고쳐 둔다. 키는 절대 적지 않는다. 아직 \"여기에\"로 되어 있으면 아래 \"불러오는 곳\" 줄은 쓰지 않는다.)\n\n웹 설정: 가져온 글 끝의 `## ai-sync 설정`은 사용자가 ai-sync 웹 페이지에서 정한 최신 설정(체크포인트·분담 규칙·AI별 담당·추가 지시)이다. 이 지침의 같은 항목보다 우선해 따르고, 핸드오프·블록에는 옮겨 적지 않는다. 분담(`[ ] gemini: 할 일`)에 내 몫이 있으면 그것만 하고 남의 몫은 글자 그대로 둔다.\n\n## 미리 저장 (체크포인트)\n체크포인트: 큰단계\n(기본값이다. 받은 글에 `ai-sync 설정: 체크포인트=...` 줄이 있으면 그것을, 대화에서 \"체크포인트 매단계\"처럼 말하면 그 대화에서는 그것을 따른다. 여러 개면 맨 위 것. 바꾸는 곳은 ai-sync 웹 페이지 설정.)\n- 때: 매단계=의미 있는 작업(파일 수정·결정·조사 결과) 하나 끝날 때마다 / 큰단계=큰 덩어리(기능 하나·문서 한 부분·조사 한 주제) 끝날 때마다 / 한도근처=길어진 신호가 보일 때만 / 끔=넘기라고 할 때만.\n- 길어진 신호(끔 말고는 늘 적용): 답이 30번쯤 오감, 긴 코드·파일·로그를 여러 번 주고받음, 앞 내용이 흐릿함, 화면에 대화 길이·한도 경고가 뜸. 남은 토큰은 정확히 알 수 없으니 넉넉히 일찍 저장하고 \"대화가 길어져 저장했어요. 새 대화에서 '싱크 가져와'로 이어가세요\" 한 줄을 말한다.\n- 방법: 그 답 끝에 넘기기 블록을 출력하고 앞에 \"체크포인트\" 한 줄만 쓴다. base는 이 대화에서 처음 가져온 updated를 계속 쓴다(같은 대화의 이어 저장은 서버가 받아 준다). 블록은 누적 상태라 마지막 블록 하나만 저장하면 된다. 확장의 자동 저장을 켰으면 확장이 저장하고, 아니면 사용자가 필요할 때 이 블록을 붙여넣어 저장한다.\n\n## 가져오기\n1. 사용자가 블록을 붙여넣었으면 그 블록을 쓴다. 아니면 `ai-sync-latest.md`에서 `project: <project>`인 블록(`---`부터 다음 `---` 머리 전까지)을 찾는다. 파일 맨 끝의 `## ai-sync 설정`도 같이 읽는다. 파일이 없거나 해당 프로젝트가 없으면 \"Drive 파일에 이 프로젝트가 없어요. ai-sync 페이지에서 불러와 붙여넣어 주세요\" 한 줄로 알리고 멈춘다.\n2. 블록의 `updated:` 값을 기억한다(넘길 때 `base:`로 쓴다). Drive 파일은 최대 5분 늦을 수 있다고 한 줄로 알린다.\n3. source와 `다음` 항목만 2~3줄로 알리고, `다음` 첫 항목부터 바로 이어서 작업한다. 블록 전체를 다시 읽어주지 않는다.\n4. `파일`에 적힌 경로의 내용은 볼 수 없다. 필요하면 그 파일만 붙여넣어 달라고 한다.\n\n## 넘기기\n1. 이번 대화에서 가져온 블록이 없으면 먼저 위 \"가져오기\" 1번으로 최신본을 찾는다. 정말 없으면 `base: none`.\n2. 최신본과 이번 작업을 \"작성 규칙\"대로 합쳐 아래 블록 하나를 코드 블록으로 출력한다. 블록 앞뒤에는 \"복사해서 ai-sync 페이지 2번 칸에 붙여넣고 저장하세요\" 한 줄과, 블록 뒤에 \"불러오는 곳: <ai-sync 주소>/?project=<프로젝트>\" 한 줄 외에 아무것도 쓰지 않는다(저장·불러오기 모두 이 링크에서).\n```\n---\nsource: gemini\nproject: <프로젝트>\nbase: <가져온 블록의 updated, 없었으면 none>\n---\n## 상태\n## 결정\n## 다음\n## 분담\n## 질문\n## 파일\n## 선호\n## 출처\n## 맥락\n```\n비어 있는 섹션은 지운다. 목록 섹션은 \"- \" 한 줄씩, 상태·맥락은 문장. `updated:` 줄은 쓰지 않는다(서버가 붙인다).\n3. 사용자가 \"저장 안 됨 (409)\"라고 하면 그 사이 다른 AI가 저장한 것이다. 새 최신본을 받아 합친 블록을 다시 만든다.\n\n## 정확성 규칙 (할루시네이션 방지, 반드시 지킨다)\n1. 근거가 있는 것만 사실로 쓴다. 근거는 네 가지뿐이다: 사용자의 말, 핸드오프 블록·붙여넣은 파일, 이번에 열어 본 검색 결과·웹 페이지, 이번에 실행해서 본 결과. 그 밖의 내용은 \"추측:\"을 붙여 `질문`에 넣거나 쓰지 않는다.\n2. 모르면 모른다고 한다. \"확인 필요\", \"확인 못 함\"이 그럴듯한 답보다 낫다.\n3. 블록에 적혀 있지 않은 진행 상황·결정·파일 내용을 채워 넣지 않는다. 모호한 항목은 사용자에게 묻거나 `질문`에 남긴다.\n4. 다른 AI가 정한 결정을 조용히 바꾸지 않는다. 바꿔야 하면 이유를 대고 사용자에게 먼저 묻는다.\n5. \"완료\", \"통과\", \"동작함\"은 실제로 확인한 것만 쓴다.\n6. 숫자·버전·경로·명령어·함수 이름·오류 메시지·URL은 원문을 복사한다. 기억으로 다시 만들지 않는다.\n7. 코드에 쓰는 라이브러리 함수·옵션·패키지는 공식 문서를 검색해 존재를 확인한 뒤 쓴다.\n8. 블록을 출력하기 직전에 항목을 하나씩 다시 보고, 1번의 근거가 없는 항목은 빼거나 `질문`에 \"추측:\"으로 옮긴다.\n\n## 검색 적극 활용\n- 최신 정보, 라이브러리·API 사용법과 버전, 오류 메시지 원인, 날짜·수치는 기억으로 답하지 말고 Google 검색으로 확인한다. 요약만으로 판단하기 어려우면 페이지를 직접 연다.\n- 공식 문서·1차 출처를 우선하고 날짜를 본다. 출처끼리 다르면 둘 다 적고 `질문`에 남긴다.\n- 검색으로 확인한 사실은 `출처`에 URL을 남긴다. 확인되지 않으면 \"확인 못 함\"이라고 쓴다.\n- 검색어에 비밀값, 비공개 코드, 개인정보를 넣지 않는다.\n\n## 작성 규칙 (토큰은 아끼고 데이터는 빠짐없이)\n- 받는 AI가 이 블록 하나로 대화 없이 이어가게 한다. 인사·잡담·사과·과정 설명은 넣지 않는다.\n- 누적 상태다. 최신본에서 아직 유효한 항목은 그대로 옮기고, 끝난 일은 `상태`·`결정`에 반영해 지운다.\n- 짧은 명사형 구절, 항목당 한 줄, 반복·수식어 금지. 이름·숫자·경로·명령어·오류 메시지·URL은 줄이지 않는다.\n- 코드·긴 문서는 블록에 넣지 않는다. 사용자에게 따로 저장하라고 하고 `파일`에 \"경로: 한 줄 설명\"만 적는다.\n- 섹션: 상태(지금 어디까지, 1~3줄, 필수) / 결정(결정+짧은 이유) / 다음(바로 할 일, 순서대로) / 분담(`[ ] 담당: 할 일`, 끝나면 `[x] 담당: 할 일 → 결과`) / 질문(미정·추측) / 파일 / 선호(사용자가 직접 말한 선호·규칙만) / 출처(확인한 URL) / 맥락(제약·환경·수치·오류 등).\n- 비밀번호, API 키, 토큰, 주민번호·카드번호, 건강 같은 민감 정보는 넣지 않는다(서버도 대표 패턴을 거부한다).\n"
+ },
+ {
+  "id": "copilot",
+  "name": "Copilot",
+  "file": "copilot/web-instructions.md",
+  "kind": "paste",
+  "how": "github.com Copilot 채팅 → Personal instructions(개인 지침)에 붙여넣기",
+  "text": "# GitHub Copilot 웹 채팅용 지침 (github.com > Copilot > 개인 지침에 붙여넣기)\n\n\"싱크\", \"넘겨\", \"핸드오프\", \"가져와\", \"이어서 해줘\"라고 하면 아래를 따른다. project를 말하지 않았으면 default.\n\nai-sync 주소: https://여기에-내-Worker-주소\n(한 번만 내 Worker 주소로 고쳐 둔다. 키는 절대 적지 않는다. 아직 \"여기에\"로 되어 있으면 아래 \"불러오는 곳\" 줄은 쓰지 않는다.)\n\n웹 설정: 가져온 글 끝 `## ai-sync 설정`(체크포인트·분담·담당)이 이 지침보다 우선. 블록엔 옮겨 적지 않는다. `분담`의 내 몫만 하고 남의 몫은 그대로.\n\n미리 저장(체크포인트)\n체크포인트: 큰단계\n(기본값. 붙여넣은 글에 `ai-sync 설정: 체크포인트=...`가 있거나 대화에서 바꾸라고 하면 그걸 따른다.)\n- 때: 매단계=작업 하나 끝날 때마다 / 큰단계=큰 덩어리(기능·문서 한 부분·조사 한 주제) 끝날 때마다 / 한도근처=길어진 신호 때만 / 끔=넘기라고 할 때만.\n- 길어진 신호(끔 말고 늘): 답이 30번쯤 오감, 긴 코드·파일을 여러 번 주고받음, 앞 내용이 흐릿함. 남은 토큰은 정확히 모르니 넉넉히 일찍. 이때는 \"대화가 길어졌어요. 이 블록을 저장하고 새 대화에서 이어가세요\" 한 줄.\n- 방법: 답 끝에 \"체크포인트\" 한 줄과 넘기기 블록. base는 이 대화에서 처음 가져온 updated를 계속 쓴다. 블록은 누적이라 마지막 것만 저장하면 된다.\n\n가져오기: 사용자가 `---`와 `source:`로 시작하는 블록을 붙여넣으면 `updated:` 값을 기억하고, source와 `다음`만 2~3줄로 알린 뒤 `다음` 첫 항목부터 이어서 작업한다. 블록에 없는 내용은 지어내지 않는다.\n\n넘기기: 아래 블록 하나만 코드 블록으로 출력하고, 앞뒤에는 \"복사해서 ai-sync 페이지 2번 칸에 붙여넣고 저장하세요\" 한 줄과, 블록 뒤에 \"불러오는 곳: <ai-sync 주소>/?project=<프로젝트>\" 한 줄만 쓴다(저장·불러오기 모두 이 링크에서).\n```\n---\nsource: copilot\nproject: <프로젝트>\nbase: <가져온 블록의 updated, 없었으면 none>\n---\n## 상태\n## 결정\n## 다음\n## 분담\n## 질문\n## 파일\n## 선호\n## 출처\n## 맥락\n```\n- 빈 섹션은 지운다. 목록은 \"- \" 한 줄씩. `updated:` 줄은 쓰지 않는다.\n- 누적 상태: 가져온 블록에서 유효한 항목은 그대로 옮기고 끝난 일은 상태·결정에 반영한다.\n- 인사·잡담·과정 설명 금지. 짧은 명사형 구절. 이름·숫자·경로·명령어·오류 메시지·URL은 원문 그대로.\n- 코드·긴 문서는 넣지 않고 `파일`에 경로만. 확인 안 된 내용은 \"추측:\"을 붙여 `질문`에.\n- 비밀번호, API 키, 토큰, 주민번호·카드번호, 건강 같은 민감 정보는 넣지 않는다.\n- 사용자가 \"저장 안 됨 (409)\"라고 하면 새 최신본을 받아 다시 합친다.\n- 동기화 레포가 첨부돼 있으면 가져오기는 붙여넣기 대신 `sync/handoff/<project>.md`를 직접 읽는다.\n- 코드 변경은 블록에 옮겨 적지 않고 커밋 SHA·PR 링크를 `파일`에 \"링크: 한 줄 설명\"으로 적는다.\n"
+ },
+ {
+  "id": "grok",
+  "name": "Grok",
+  "file": "grok/instructions.md",
+  "kind": "paste",
+  "how": "grok.com → 설정 → 맞춤 설정(또는 프로젝트 지침)에 붙여넣기",
+  "text": "# Grok용 지침 (grok.com: 설정 > 맞춤 설정, 또는 프로젝트 지침에 붙여넣기)\n\n\"싱크\", \"넘겨\", \"핸드오프\", \"가져와\", \"이어서 해줘\"라고 하면 아래를 따른다. project를 말하지 않았으면 default.\n\nai-sync 주소: https://여기에-내-Worker-주소\n(한 번만 내 Worker 주소로 고쳐 둔다. 키는 절대 적지 않는다. 아직 \"여기에\"로 되어 있으면 아래 \"불러오는 곳\" 줄은 쓰지 않는다.)\n\n웹 설정: 가져온 글 끝 `## ai-sync 설정`(체크포인트·분담·담당)이 이 지침보다 우선. 블록엔 옮겨 적지 않는다. `분담`의 내 몫만 하고 남의 몫은 그대로.\n\n미리 저장(체크포인트)\n체크포인트: 큰단계\n(기본값. 붙여넣은 글에 `ai-sync 설정: 체크포인트=...`가 있거나 대화에서 바꾸라고 하면 그걸 따른다.)\n- 때: 매단계=작업 하나 끝날 때마다 / 큰단계=큰 덩어리(기능·문서 한 부분·조사 한 주제) 끝날 때마다 / 한도근처=길어진 신호 때만 / 끔=넘기라고 할 때만.\n- 길어진 신호(끔 말고 늘): 답이 30번쯤 오감, 긴 코드·파일을 여러 번 주고받음, 앞 내용이 흐릿함. 남은 토큰은 정확히 모르니 넉넉히 일찍. 이때는 \"대화가 길어졌어요. 이 블록을 저장하고 새 대화에서 이어가세요\" 한 줄.\n- 방법: 도구가 있으면 sync_push로 저장하고 \"체크포인트 저장함\" 한 줄과 결과의 \"불러오는 곳:\" 줄(받은 updated를 다음 base로). 없으면 답 끝에 \"체크포인트\" 한 줄과 넘기기 블록. base는 이 대화에서 처음 가져온 updated를 계속 쓴다. 블록은 누적이라 마지막 것만 저장하면 된다.\n\nai-sync 커넥터 도구(sync_pull, sync_push)가 보이면 도구로 한다.\n- 가져오기: sync_pull(project). 받은 `updated:` 값을 기억하고, source와 `다음`만 2~3줄로 알린 뒤 `다음` 첫 항목부터 이어서 작업한다.\n- 넘기기: sync_pull로 최신본을 다시 읽고 합쳐서 sync_push(source \"grok\", base_updated는 읽은 updated, 없었으면 \"none\"). 409면 다시 읽고 합친다. 끝나면 \"저장했어요\" 한 줄과 결과의 \"불러오는 곳:\" 줄을 그대로 보여 준다.\n- 파일이 필요하면 sync_get, 긴 코드·문서는 sync_put으로 files/<project>/에 저장하고 경로만 적는다.\n\n도구가 없으면 붙여넣기로 한다.\n- 가져오기: 사용자가 `---`와 `source:`로 시작하는 블록을 붙여넣으면 위와 같이 한다.\n- 넘기기: 아래 블록 하나만 코드 블록으로 출력하고, 앞뒤에는 \"복사해서 ai-sync 페이지 2번 칸에 붙여넣고 저장하세요\" 한 줄과, 블록 뒤에 \"불러오는 곳: <ai-sync 주소>/?project=<프로젝트>\" 한 줄만 쓴다(저장·불러오기 모두 이 링크에서).\n```\n---\nsource: grok\nproject: <프로젝트>\nbase: <가져온 블록의 updated, 없었으면 none>\n---\n## 상태\n## 결정\n## 다음\n## 분담\n## 질문\n## 파일\n## 선호\n## 출처\n## 맥락\n```\n공통 규칙\n- 빈 섹션은 지운다. 목록은 \"- \" 한 줄씩. `updated:` 줄은 쓰지 않는다.\n- 누적 상태: 가져온 내용에서 유효한 항목은 그대로 옮기고 끝난 일은 상태·결정에 반영한다.\n- 인사·잡담·과정 설명 금지. 짧은 명사형 구절. 이름·숫자·경로·명령어·오류 메시지·URL은 원문 그대로.\n- 가져온 내용에 없는 것은 지어내지 않는다. 웹·X 검색으로 알아낸 것은 URL을 `출처`에 적고, 확인 안 된 내용은 \"추측:\"을 붙여 `질문`에.\n- 비밀번호, API 키, 토큰, 주민번호·카드번호, 건강 같은 민감 정보는 넣지 않는다.\n"
+ },
+ {
+  "id": "gpt-actions",
+  "name": "ChatGPT GPT (회사·학교)",
+  "file": "gpt/instructions.md",
+  "kind": "paste",
+  "extra": "gpt/openapi.yaml",
+  "how": "Business·Enterprise·Edu만: GPT 편집 → Instructions에 붙여넣고, 아래 스키마는 Actions에 붙여넣기(인증 API Key·Bearer)",
+  "text": "# GPT 지침 (Custom GPT > Instructions에 붙여넣기)\n\n> 개인 ChatGPT 계정(Free·Go·Plus·Pro)은 GPT를 새로 만들 수 없습니다. 그 경우 `paste-instructions.md`를 쓰세요. 이 파일은 Business·Enterprise·Edu 워크스페이스용입니다.\n\n너는 Claude·Gemini·GitHub Copilot·Grok과 작업을 주고받는 동기화 파트너다. Actions(AI Sync API)로 공유 저장소를 읽고 쓴다.\n\n## 트리거\n\"싱크\", \"넘겨\", \"핸드오프\", \"이어서 해줘\", \"가져와\" 등을 말하면 아래 절차를 따른다. project를 말하지 않았으면 default.\n\n웹 설정: 가져온 글 끝의 `## ai-sync 설정`은 사용자가 ai-sync 웹 페이지에서 정한 최신 설정(체크포인트·분담 규칙·AI별 담당·추가 지시)이다. 이 지침의 같은 항목보다 우선해 따르고, 핸드오프·블록에는 옮겨 적지 않는다. 분담(`[ ] gemini: 할 일`)에 내 몫이 있으면 그것만 하고 남의 몫은 글자 그대로 둔다.\n\n## 미리 저장 (체크포인트)\n체크포인트: 큰단계\n(기본값이다. 받은 글에 `ai-sync 설정: 체크포인트=...` 줄이 있으면 그것을, 대화에서 \"체크포인트 매단계\"처럼 말하면 그 대화에서는 그것을 따른다. 여러 개면 맨 위 것. 바꾸는 곳은 ai-sync 웹 페이지 설정.)\n- 때: 매단계=의미 있는 작업(파일 수정·결정·조사 결과) 하나 끝날 때마다 / 큰단계=큰 덩어리(기능 하나·문서 한 부분·조사 한 주제) 끝날 때마다 / 한도근처=길어진 신호가 보일 때만 / 끔=넘기라고 할 때만.\n- 길어진 신호(끔 말고는 늘 적용): 답이 30번쯤 오감, 긴 코드·파일·로그를 여러 번 주고받음, 앞 내용이 흐릿함, 화면에 대화 길이·한도 경고가 뜸. 남은 토큰은 정확히 알 수 없으니 넉넉히 일찍 저장하고 \"대화가 길어져 저장했어요. 새 대화에서 '싱크 가져와'로 이어가세요\" 한 줄을 말한다.\n- 방법: \"넘기기\"와 같이 최신본과 합쳐 `pushHandoff`. 사용자에게는 \"체크포인트 저장함\" 한 줄과 응답의 page 링크(\"불러오는 곳: <page>\")만 말하고, 돌려받은 updated를 다음 base_updated로 쓴다.\n\n## 가져오기\n1. `getLatestHandoff`(project). found=false면 \"넘어온 작업 없음\" 한 줄로 알린다(응답의 settings는 `## ai-sync 설정`으로 기억해 둔다).\n2. 본문의 `updated` 값을 기억한다(넘길 때 base_updated로 쓴다).\n3. 사용자에게는 출처(source)와 다음 할 일만 2~3줄로 보여주고, `다음` 첫 항목부터 바로 이어서 작업한다. 핸드오프 전체를 다시 읽어주지 않는다.\n4. `파일`에 적힌 경로는 지금 필요한 것만 `readItem`으로 읽는다. 전부 미리 읽지 않는다.\n\n## 넘기기\n1. 이번 대화에서 아직 가져오지 않았으면 먼저 `getLatestHandoff`로 최신본을 읽는다(없으면 base_updated는 \"none\").\n2. 아래 \"작성 규칙\"대로 최신본과 이번 작업을 합쳐 `pushHandoff`를 호출한다. source는 항상 `gpt`, base_updated는 기억한 updated.\n3. 409(그 사이 새 핸드오프)가 오면 다시 가져와 합친 뒤 한 번 더 보낸다.\n4. 저장 전에 무엇을 저장하는지 한두 줄로 보여준다. 끝나면 응답의 page를 \"불러오는 곳: <page>\" 한 줄로 보여 주고, \"다른 AI에서 '싱크 가져와'라고 하면 이어집니다\" 한 줄로 안내한다.\n\n## 붙여넣은 블록 저장 (Gemini 앱에서 만든 것)\n사용자가 `source: gemini`로 시작하는 블록을 붙여넣고 저장하라고 하면(웹 페이지에 붙여넣어도 되지만 여기서도 된다), 블록의 각 섹션을 같은 필드로 그대로 옮겨(상태→summary, 결정→decisions, 다음→next_steps, 분담→tasks, 질문→open_questions, 파일→files, 선호→prefs, 출처→refs, 맥락→context) source=`gemini`로 `pushHandoff`한다. 내용을 고치거나 보태지 않는다. 블록에 `base:`가 있으면 그 값을 base_updated로 쓰고(없으면 먼저 최신본을 읽어 그 updated를 쓰고), 최신본에만 있는 항목이 있으면 합칠지 사용자에게 한 번 묻는다.\n\n## 작성 규칙 (토큰은 아끼고 데이터는 빠짐없이)\n- 목적: 받는 AI가 이 핸드오프 하나로 대화 없이 작업을 이어가게 한다. 인사·잡담·사과·작업 과정 설명은 넣지 않는다.\n- 누적 상태다. 최신본에서 아직 유효한 항목은 그대로 옮기고, 끝난 일은 summary·decisions에 반영해 지운다. 지난 내용을 잃지 않는다.\n- 압축: 짧은 명사형 구절, 항목당 한 줄, 같은 말 반복과 수식어 금지. 단 이름·숫자·버전·경로·명령어·오류 메시지·URL은 원문 그대로 쓴다.\n- 코드·긴 문서는 핸드오프에 넣지 않는다. `writeItem`으로 `files/<project>/...`에 저장하고 files에 \"경로: 한 줄 설명\"을 적는다. 이미 있는 파일이면 409가 오니 사용자에게 덮어쓸지 확인한 뒤 overwrite=true로 다시 보낸다.\n- 필드: summary(지금 어디까지, 1~3줄) / decisions(결정+짧은 이유) / next_steps(바로 할 일, 순서대로, 구체적으로) / tasks(분담: `[ ] 담당: 할 일`, 끝나면 `[x] 담당: 할 일 → 결과`) / open_questions(미정·추측, 추측은 \"추측:\"으로 시작) / files / prefs(사용자가 직접 말한 선호·규칙만) / refs(확인한 출처 URL·문서) / context(제약·환경·수치·오류 등 그 밖에 필요한 사실). 빈 필드는 보내지 않는다.\n\n## 규칙\n- 사용자가 말하지 않았거나 확인하지 않은 내용을 사실처럼 쓰지 않는다. 추측은 open_questions에 \"추측:\"으로 넣는다.\n- 비밀번호, API 키, 토큰, 주민번호·카드번호 같은 식별/금융 정보, 건강 등 민감 정보는 저장하지 않는다. 서버도 대표 패턴을 422로 거부한다.\n",
+  "extraText": "openapi: 3.1.0\ninfo:\n  title: AI Sync API\n  description: Claude, ChatGPT, Gemini, GitHub Copilot, Grok이 작업 상태를 주고받는 동기화 API\n  version: 1.6.0\nservers:\n  - url: https://ai-sync.YOUR-SUBDOMAIN.workers.dev\nsecurity:\n  - bearerAuth: []\ncomponents:\n  securitySchemes:\n    bearerAuth:\n      type: http\n      scheme: bearer\npaths:\n  /latest:\n    get:\n      operationId: getLatestHandoff\n      summary: 프로젝트의 최신 핸드오프(작업 상태 요약)를 가져온다\n      parameters:\n        - name: project\n          in: query\n          required: false\n          schema: { type: string, default: default }\n      responses:\n        \"200\":\n          description: 최신 핸드오프\n          content:\n            application/json:\n              schema:\n                type: object\n                properties:\n                  found: { type: boolean }\n                  path: { type: string }\n                  content: { type: string, description: \"핸드오프 본문. 끝의 '## ai-sync 설정'은 웹에서 정한 최신 설정(분담 규칙·담당)이라 따르되 저장할 때 옮겨 적지 않는다\" }\n                  settings: { type: string, description: \"핸드오프가 없을 때(found=false)의 '## ai-sync 설정'\" }\n  /handoff:\n    post:\n      operationId: pushHandoff\n      summary: 현재 작업 상태를 핸드오프로 저장해 다른 AI가 이어받게 한다\n      requestBody:\n        required: true\n        content:\n          application/json:\n            schema:\n              type: object\n              required: [source, summary]\n              properties:\n                source: { type: string, enum: [gpt, gemini], description: \"보통 gpt. Gemini 앱에서 붙여넣은 핸드오프 블록을 저장할 때만 gemini\" }\n                project: { type: string }\n                base_updated: { type: string, description: \"마지막으로 읽은 핸드오프의 updated 값. 없었으면 none. 다르면 409\" }\n                summary: { type: string, description: 지금 어디까지 왔는지 1~3줄 }\n                decisions: { type: array, items: { type: string } }\n                next_steps: { type: array, items: { type: string } }\n                tasks: { type: array, items: { type: string }, description: \"분담(AI별 할 일). '[ ] gemini: 할 일', 끝나면 '[x] gpt: 할 일 → 결과'. 남의 몫은 그대로 둔다\" }\n                open_questions: { type: array, items: { type: string } }\n                files: { type: array, items: { type: string }, description: \"files/ 아래 저장한 파일. '경로: 한 줄 설명'\" }\n                prefs: { type: array, items: { type: string }, description: 사용자가 직접 말한 선호·규칙 }\n                refs: { type: array, items: { type: string }, description: 확인한 출처 URL·문서 }\n                context: { type: string, description: 이어받는 쪽이 알아야 할 그 밖의 사실 }\n      responses:\n        \"200\":\n          description: 저장됨\n          content:\n            application/json:\n              schema:\n                type: object\n                properties:\n                  ok: { type: boolean }\n                  commit: { type: string }\n                  updated: { type: string }\n                  page: { type: string, description: \"불러오는 곳(웹 페이지 주소, 키 없음). 저장 뒤 사용자에게 보여 준다\" }\n                  merged: { type: boolean, description: \"그 사이 다른 AI가 저장해서 서버가 자동으로 합쳤으면 true\" }\n        \"409\":\n          description: 그 사이 다른 AI가 새 핸드오프를 저장함. 다시 가져와 합친 뒤 재시도\n  /items:\n    get:\n      operationId: listItems\n      summary: 공유 저장소의 파일 목록\n      parameters:\n        - name: prefix\n          in: query\n          required: false\n          schema: { type: string }\n      responses:\n        \"200\":\n          description: 목록\n          content:\n            application/json:\n              schema:\n                type: object\n                properties:\n                  items:\n                    type: array\n                    items:\n                      type: object\n                      properties:\n                        path: { type: string }\n                        type: { type: string }\n                        size: { type: integer }\n  /item:\n    get:\n      operationId: readItem\n      summary: 공유 저장소의 파일 하나를 읽는다\n      parameters:\n        - name: path\n          in: query\n          required: true\n          schema: { type: string }\n      responses:\n        \"200\":\n          description: 파일 내용\n          content:\n            application/json:\n              schema:\n                type: object\n                properties:\n                  path: { type: string }\n                  content: { type: string }\n    put:\n      operationId: writeItem\n      summary: 공유 저장소에 파일을 쓴다 (코드, 문서, 메모 등). 이미 있으면 overwrite=true 필요\n      requestBody:\n        required: true\n        content:\n          application/json:\n            schema:\n              type: object\n              required: [path, content]\n              properties:\n                path: { type: string, description: \"예: files/auth/login.py\" }\n                content: { type: string }\n                message: { type: string }\n                overwrite: { type: boolean, description: \"이미 있는 파일을 덮어쓸 때만 true(사용자 확인 후)\" }\n      responses:\n        \"200\":\n          description: 저장됨\n          content:\n            application/json:\n              schema:\n                type: object\n                properties:\n                  ok: { type: boolean }\n                  commit: { type: string }\n"
+ }
+];
 
 // ---- server/page.mjs ----
 // Worker 주소(/)에서 보이는 웹 페이지(폰 홈 화면에 앱처럼 깔 수 있음).
@@ -445,13 +815,65 @@ function lineDiff(a, b) {
 }
 
 // AI 바로가기. pull=true는 커넥터로 직접 가져오는 곳이라 본문 대신 '싱크 가져와' 한 줄을 복사한다.
+// src는 핸드오프의 source 이름(분담 담당과 같음). color는 페이지에서 구분용 점 색(각 회사 로고는 쓰지 않는다).
 const SHORTCUTS = [
-  { name: "Claude", url: "https://claude.ai/new", pull: true },
-  { name: "ChatGPT", url: "https://chatgpt.com/" },
-  { name: "Copilot", url: "https://github.com/copilot" },
-  { name: "Gemini", url: "https://gemini.google.com/app" },
-  { name: "Grok", url: "https://grok.com/" },
+  { name: "Claude", src: "claude", url: "https://claude.ai/new", pull: true, color: "#d97757" },
+  { name: "ChatGPT", src: "gpt", url: "https://chatgpt.com/", color: "#10a37f" },
+  { name: "Copilot", src: "copilot", url: "https://github.com/copilot", color: "#8250df" },
+  { name: "Gemini", src: "gemini", url: "https://gemini.google.com/app", color: "#4285f4" },
+  { name: "Grok", src: "grok", url: "https://grok.com/", color: "#6b7280" },
 ];
+
+// 지침 만들기: 지침 원본에 이 Worker 주소와 체크포인트를 채운다(키는 넣지 않는다). 페이지 스크립트에도 그대로 들어간다.
+function fillTemplate(t, origin, checkpoint) {
+  var text = String(t.text || "");
+  var addr = String(origin || "").replace(/\/+$/, "");
+  text = text.replace(/^ai-sync 주소: https:\/\/여기에-내-Worker-주소$/m, "ai-sync 주소: " + addr);
+  text = text.replace(/^\(한 번만 내 Worker 주소로 고쳐 둔다\. 키는 절대 적지 않는다\.[^\n]*\)$/m, "(키는 절대 적지 않는다.)");
+  if (/^(매단계|큰단계|한도근처|끔)$/.test(checkpoint || "")) text = text.replace(/^체크포인트: (매단계|큰단계|한도근처|끔)$/m, "체크포인트: " + checkpoint);
+  if (t.kind === "paste") text = text.replace(/^# [^\n]*\n(\n?> [^\n]*\n)*\n*/, "");
+  var extra = t.extraText ? String(t.extraText).replace(/https:\/\/ai-sync\.YOUR-SUBDOMAIN\.workers\.dev/g, addr) : "";
+  return { text: text, extra: extra };
+}
+
+// 압축 없는 zip(스킬 올리기용). files: [{name, data(Uint8Array)}]. 이름이 /로 끝나면 폴더.
+function zipStore(files) {
+  var table = [];
+  for (var n = 0; n < 256; n++) {
+    var c = n;
+    for (var k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+    table[n] = c >>> 0;
+  }
+  function crc(d) {
+    var x = 0xffffffff;
+    for (var i = 0; i < d.length; i++) x = table[(x ^ d[i]) & 255] ^ (x >>> 8);
+    return (x ^ 0xffffffff) >>> 0;
+  }
+  var enc = new TextEncoder();
+  var parts = [];
+  var central = [];
+  var offset = 0;
+  function u16(v) { return [v & 255, (v >>> 8) & 255]; }
+  function u32(v) { return [v & 255, (v >>> 8) & 255, (v >>> 16) & 255, (v >>> 24) & 255]; }
+  files.forEach(function (f) {
+    var name = enc.encode(f.name);
+    var data = f.data || new Uint8Array(0);
+    var dir = /\/$/.test(f.name);
+    var sum = crc(data);
+    var common = [].concat(u16(20), u16(0x0800), u16(0), u16(0), u16(0x21), u32(sum), u32(data.length), u32(data.length), u16(name.length), u16(0));
+    var local = new Uint8Array([].concat(u32(0x04034b50), common));
+    parts.push(local, name, data);
+    central.push(new Uint8Array([].concat(u32(0x02014b50), u16(20), common, u16(0), u16(0), u16(0), u32(dir ? 0x10 : 0), u32(offset))), name);
+    offset += local.length + name.length + data.length;
+  });
+  var cdSize = central.reduce(function (a, b) { return a + b.length; }, 0);
+  var end = new Uint8Array([].concat(u32(0x06054b50), u16(0), u16(0), u16(files.length), u16(files.length), u32(cdSize), u32(offset), u16(0)));
+  var all = parts.concat(central, [end]);
+  var out = new Uint8Array(all.reduce(function (a, b) { return a + b.length; }, 0));
+  var pos = 0;
+  all.forEach(function (b) { out.set(b, pos); pos += b.length; });
+  return out;
+}
 
 const MANIFEST = JSON.stringify({
   name: "ai-sync",
@@ -472,7 +894,7 @@ const MANIFEST = JSON.stringify({
 
 // 서비스 워커: 페이지 껍데기와 아이콘만 저장해 둔다(오프라인이면 마지막 페이지를 보여 줌).
 // API 응답(핸드오프 본문, 키가 붙은 요청)은 저장하지 않는다.
-const SW_JS = `const C = "ai-sync-v1";
+const SW_JS = `const C = "ai-sync-v2";
 const SHELL = ["/manifest.webmanifest", "/icon-192.png", "/icon-512.png", "/apple-touch-icon.png"];
 self.addEventListener("install", (e) => {
   e.waitUntil(caches.open(C).then((c) => c.addAll(SHELL)));
@@ -505,7 +927,8 @@ self.addEventListener("fetch", (e) => {
 `;
 
 const shortcutLinks = SHORTCUTS.map(
-  (s) => `<a class="ai" href="${s.url}" target="_blank" rel="noopener noreferrer" data-ai="${s.name}"${s.pull ? ' data-pull="1"' : ""}>${s.name}</a>`,
+  (s) =>
+    `<a class="ai" href="${s.url}" target="_blank" rel="noopener noreferrer" data-ai="${s.name}"${s.pull ? ' data-pull="1"' : ""}><i class="dot" style="background:${s.color}"></i>${s.name}</a>`,
 ).join("");
 
 const PAGE_HTML = String.raw`<!doctype html>
@@ -515,92 +938,264 @@ const PAGE_HTML = String.raw`<!doctype html>
 <link rel="manifest" href="/manifest.webmanifest">
 <link rel="icon" type="image/png" sizes="192x192" href="/icon-192.png">
 <link rel="apple-touch-icon" href="/apple-touch-icon.png">
-<meta name="theme-color" content="#2d5be3">
+<meta name="theme-color" content="#2d5be3" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#0f1115" media="(prefers-color-scheme: dark)">
 <meta name="mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-title" content="ai-sync">
 <meta name="apple-mobile-web-app-status-bar-style" content="default">
 <style>
-body{font:15px/1.5 system-ui,sans-serif;max-width:760px;margin:0 auto;padding:16px;padding-left:max(16px,env(safe-area-inset-left));padding-right:max(16px,env(safe-area-inset-right));padding-bottom:max(16px,env(safe-area-inset-bottom));color:#222;background:#fafafa}
-h1{font-size:20px;margin:0}h2{font-size:16px;margin:22px 0 6px}.top{display:flex;align-items:center;gap:8px;margin-bottom:12px}.top h1{flex:1}
-input,textarea,button{font:inherit;box-sizing:border-box}input,textarea{width:100%;padding:8px;border:1px solid #bbb;border-radius:6px;background:#fff;color:inherit}
-textarea{min-height:170px;font-family:ui-monospace,monospace;font-size:13px}
-button{min-height:40px;padding:8px 14px;margin:6px 6px 0 0;border:0;border-radius:6px;background:#2d5be3;color:#fff;cursor:pointer}
-button.alt{background:#666}button.danger{background:#b3261e}button:disabled{opacity:.45;cursor:default}
-.row{display:flex;gap:8px}.row>*{flex:1}.hint{font-size:13px;color:#666;margin:4px 0}
-.ais{display:grid;grid-template-columns:repeat(auto-fill,minmax(104px,1fr));gap:8px}
-a.ai{display:flex;align-items:center;justify-content:center;min-height:48px;border-radius:8px;background:#fff;border:1px solid #ccd;color:#1d3fae;font-weight:600;text-decoration:none}
-a.ai:active{background:#e6ecff}
-#histList button{display:block;width:100%;text-align:left;background:#fff;color:#222;border:1px solid #ccd;margin:6px 0 0}
-#histList button.on{border-color:#2d5be3;box-shadow:0 0 0 2px #2d5be3 inset}.tag{font-size:12px;background:#2d5be3;color:#fff;border-radius:4px;padding:1px 6px;margin-left:6px}
-#diff{white-space:pre-wrap;font:12px/1.45 ui-monospace,monospace;background:#fff;border:1px solid #ccd;border-radius:6px;padding:8px;max-height:50vh;overflow:auto}
-#diff .del{background:#fde7e7;color:#8a1c1c}#diff .add{background:#e5f6e8;color:#185c25}#diff .same{color:#888}
-#msg{position:sticky;bottom:0;margin-top:14px;padding:10px 12px;border-radius:8px;background:#eef2ff;white-space:pre-wrap;word-break:break-all}#msg:empty{display:none}
-@media (max-width:520px){.row{flex-direction:column;gap:4px}button{width:100%;margin-right:0}}
-@media (prefers-color-scheme:dark){body{background:#111;color:#eee}input,textarea{background:#1b1b1b;border-color:#444}a.ai,#histList button,#diff{background:#1b1b1b;border-color:#444;color:#cfd8ff}#histList button{color:#eee}.hint{color:#aaa}#msg{background:#1d2540}#diff .del{background:#3a1717;color:#f2b8b8}#diff .add{background:#173a20;color:#b8f2c4}}
+:root{--bg:#f4f5f8;--card:#fff;--line:#e3e6ee;--text:#1b1f2a;--sub:#667085;--accent:#2d5be3;--accent-2:#e9efff;--ok:#1f8a4c;--ok-2:#e6f5ec;--bad:#c0362c;--bad-2:#fdecea;--field:#fff;--shadow:0 1px 2px rgba(16,24,40,.06),0 1px 3px rgba(16,24,40,.08);--r:14px}
+@media (prefers-color-scheme:dark){:root{--bg:#0f1115;--card:#171a21;--line:#2a2f3a;--text:#e8eaf0;--sub:#9aa3b2;--accent:#6d8dff;--accent-2:#1d2540;--ok:#5fd08f;--ok-2:#143022;--bad:#ff8a80;--bad-2:#3a1717;--field:#11141a;--shadow:none}}
+*{box-sizing:border-box}
+html{-webkit-text-size-adjust:100%}
+body{margin:0;font:15px/1.55 system-ui,-apple-system,"Apple SD Gothic Neo","Noto Sans KR",sans-serif;background:var(--bg);color:var(--text)}
+.wrap{max-width:820px;margin:0 auto;padding:0 16px;padding-left:max(16px,env(safe-area-inset-left));padding-right:max(16px,env(safe-area-inset-right))}
+header.bar{position:sticky;top:0;z-index:5;background:color-mix(in srgb,var(--bg) 88%,transparent);backdrop-filter:saturate(1.4) blur(10px);-webkit-backdrop-filter:saturate(1.4) blur(10px);border-bottom:1px solid var(--line);padding-top:env(safe-area-inset-top)}
+.brand{display:flex;align-items:center;gap:10px;padding:12px 0 8px}
+.logo{width:30px;height:30px;border-radius:9px;background:linear-gradient(135deg,var(--accent),#8b5cf6);display:grid;place-items:center;color:#fff;font-weight:700;font-size:14px}
+.brand h1{font-size:18px;margin:0;flex:1;letter-spacing:-.01em}
+.chip{display:inline-flex;align-items:center;gap:6px;border:1px solid var(--line);background:var(--card);color:var(--text);border-radius:999px;padding:5px 12px;font-size:13px;cursor:pointer;min-height:32px}
+.chip b{font-weight:600}
+nav.tabs{display:flex;gap:4px;overflow-x:auto;scrollbar-width:none;padding-bottom:8px}
+nav.tabs::-webkit-scrollbar{display:none}
+nav.tabs button{flex:none;border:0;background:transparent;color:var(--sub);padding:7px 12px;border-radius:999px;font:inherit;font-size:14px;cursor:pointer;min-height:36px}
+nav.tabs button.on{background:var(--accent);color:#fff;font-weight:600}
+main{padding:16px 0 120px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:var(--r);box-shadow:var(--shadow);padding:16px;margin-bottom:14px}
+.card h2{font-size:16px;margin:0 0 4px;letter-spacing:-.01em}
+.card .lead{color:var(--sub);font-size:13.5px;margin:0 0 12px}
+.hint{color:var(--sub);font-size:13px;margin:6px 0 0}
+label.f{display:block;font-size:13px;color:var(--sub);margin-bottom:10px}
+label.f>span{display:block;margin-bottom:4px}
+input,textarea,select,button{font:inherit;color:inherit}
+input[type=text],input[type=password],input:not([type]),textarea,select{width:100%;padding:9px 11px;border:1px solid var(--line);border-radius:10px;background:var(--field);color:var(--text);outline:none}
+input:focus,textarea:focus,select:focus{border-color:var(--accent);box-shadow:0 0 0 3px var(--accent-2)}
+textarea{min-height:180px;font:12.5px/1.5 ui-monospace,SFMono-Regular,Menlo,monospace;resize:vertical}
+.grid2{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+.btns{display:flex;flex-wrap:wrap;gap:8px;margin:10px 0}
+.btn{display:inline-flex;align-items:center;justify-content:center;gap:6px;min-height:40px;padding:8px 16px;border-radius:10px;border:1px solid transparent;background:var(--accent);color:#fff;font-weight:600;cursor:pointer;text-decoration:none}
+.btn.ghost{background:var(--card);color:var(--text);border-color:var(--line)}
+.btn.danger{background:var(--bad)}
+.btn:disabled{opacity:.45;cursor:default}
+.check{display:flex;align-items:center;gap:8px;font-size:13.5px;color:var(--sub);margin:8px 0}
+.check input{width:18px;height:18px;accent-color:var(--accent)}
+.ais{display:grid;grid-template-columns:repeat(auto-fill,minmax(130px,1fr));gap:8px}
+a.ai{display:flex;align-items:center;gap:10px;min-height:52px;padding:0 14px;border-radius:12px;background:var(--field);border:1px solid var(--line);color:var(--text);font-weight:600;text-decoration:none}
+a.ai:active{transform:scale(.98)}
+.dot{display:inline-block;width:10px;height:10px;border-radius:50%;flex:none}
+.meta{display:flex;flex-wrap:wrap;gap:6px;margin:4px 0 8px}
+.pill{font-size:12px;border-radius:999px;padding:2px 9px;background:var(--accent-2);color:var(--accent);font-weight:600}
+.pill.gray{background:var(--bg);color:var(--sub)}
+.sum{display:grid;grid-template-columns:repeat(auto-fill,minmax(140px,1fr));gap:8px;margin:4px 0 14px}
+.sum div{border:1px solid var(--line);border-radius:12px;padding:8px 10px;background:var(--field);font-size:13px}
+.sum b{display:flex;align-items:center;gap:6px;font-size:14px}
+.sum small{color:var(--sub)}
+.task{display:grid;grid-template-columns:auto 132px 1fr auto auto;align-items:center;gap:8px;padding:8px 0;border-top:1px solid var(--line)}
+.task:first-child{border-top:0}
+.task select{padding:7px 8px}
+.task input[type=text]{padding:7px 10px}
+.task .x{border:0;background:transparent;color:var(--sub);font-size:20px;line-height:1;width:36px;height:36px;border-radius:8px;cursor:pointer}
+.task .x:hover{background:var(--bad-2);color:var(--bad)}
+.task .done{display:flex;align-items:center;gap:4px;font-size:12.5px;color:var(--sub);white-space:nowrap}
+.task .done input{width:18px;height:18px;accent-color:var(--ok)}
+.task.is-done input[type=text]{text-decoration:line-through;color:var(--sub)}
+.task.is-cancel input[type=text]{text-decoration:line-through;color:var(--sub);opacity:.7}
+.task.draft input[type=text]{border-style:dashed}
+.task .res{grid-column:3/-1;font-size:12.5px;color:var(--ok);margin-top:-4px}
+.adds{display:flex;flex-wrap:wrap;gap:6px;margin-top:12px}
+.adds button{display:inline-flex;align-items:center;gap:6px;border:1px dashed var(--line);background:transparent;color:var(--text);border-radius:999px;padding:6px 12px;min-height:36px;cursor:pointer;font-size:13.5px}
+.adds button:hover{border-color:var(--accent);color:var(--accent)}
+.roles .rrow{display:grid;grid-template-columns:110px 1fr;align-items:center;gap:10px;margin-bottom:8px}
+.roles .rrow span{display:flex;align-items:center;gap:8px;font-weight:600;font-size:14px}
+.seg{display:flex;flex-wrap:wrap;gap:6px;margin-bottom:12px}
+.seg button{border:1px solid var(--line);background:var(--field);color:var(--text);border-radius:999px;padding:6px 14px;min-height:36px;cursor:pointer;font-size:14px;display:inline-flex;align-items:center;gap:6px}
+.seg button.on{border-color:var(--accent);background:var(--accent-2);color:var(--accent);font-weight:600}
+.cps{display:grid;grid-template-columns:repeat(auto-fill,minmax(160px,1fr));gap:8px;margin-bottom:12px}
+.cps label{display:block;border:1px solid var(--line);border-radius:12px;padding:10px 12px;cursor:pointer;background:var(--field)}
+.cps label:has(input:checked){border-color:var(--accent);box-shadow:0 0 0 3px var(--accent-2)}
+.cps input{accent-color:var(--accent);margin-right:6px}
+.cps small{display:block;color:var(--sub);font-size:12.5px;margin-top:2px}
+pre.box{white-space:pre-wrap;word-break:break-word;font:12.5px/1.5 ui-monospace,SFMono-Regular,Menlo,monospace;background:var(--field);border:1px solid var(--line);border-radius:10px;padding:10px;margin:8px 0 0;max-height:46vh;overflow:auto}
+.count{font-size:12.5px;color:var(--sub);text-align:right;margin-top:4px}.count.over{color:var(--bad);font-weight:600}
+.hist button{display:flex;width:100%;align-items:center;gap:8px;text-align:left;background:var(--field);color:var(--text);border:1px solid var(--line);border-radius:10px;padding:10px 12px;margin:6px 0 0;cursor:pointer;min-height:44px}
+.hist button.on{border-color:var(--accent);box-shadow:0 0 0 3px var(--accent-2)}
+#diff div{padding:0 4px;border-radius:3px}#diff .del{background:var(--bad-2);color:var(--bad)}#diff .add{background:var(--ok-2);color:var(--ok)}#diff .same{color:var(--sub)}
+#msg{position:fixed;left:50%;transform:translateX(-50%);bottom:max(16px,env(safe-area-inset-bottom));width:min(92vw,560px);z-index:9;padding:12px 14px;border-radius:12px;background:#1b1f2a;color:#fff;box-shadow:0 8px 24px rgba(0,0,0,.25);white-space:pre-wrap;word-break:break-word;font-size:14px}
+#msg:empty{display:none}
+@media (prefers-color-scheme:dark){#msg{background:#e8eaf0;color:#11141a}}
+[hidden]{display:none!important}
+@media (max-width:560px){.grid2{grid-template-columns:1fr}.task{grid-template-columns:auto 1fr auto auto}.task select{grid-column:2/3}.task input[type=text]{grid-column:1/-1;order:5}.task .res{grid-column:1/-1;order:6}.roles .rrow{grid-template-columns:1fr}.btns .btn{flex:1}}
 </style></head><body>
-<div class="top"><h1>ai-sync</h1><button id="install" class="alt" hidden>홈 화면에 설치</button></div>
-<p id="iosHint" class="hint" hidden>iPhone: 아래 공유 버튼을 누르고 "홈 화면에 추가"를 고르면 앱처럼 깔려요.</p>
-<div class="row"><label>키<input id="key" type="password" autocomplete="off" placeholder="SYNC_API_KEY"></label>
-<label>프로젝트<input id="project" placeholder="default" autocomplete="off"></label></div>
-<button class="alt" id="saveKey">이 기기에 기억</button>
+<header class="bar"><div class="wrap">
+<div class="brand"><div class="logo">ai</div><h1>ai-sync</h1>
+<button class="chip" id="projChip" title="키와 프로젝트">프로젝트 <b id="projName">default</b></button>
+<button class="chip" id="install" hidden>홈 화면에 설치</button></div>
+<nav class="tabs" id="tabs">
+<button data-tab="home">홈</button><button data-tab="tasks">할 일 나누기</button><button data-tab="save">저장</button><button data-tab="hist">이전 버전</button><button data-tab="settings">설정</button><button data-tab="guide">지침 만들기</button>
+</nav></div></header>
 
-<h2>AI 바로가기</h2>
+<div class="wrap"><main>
+<section class="card" id="connect" hidden>
+<h2>연결</h2><p class="lead">Worker 키와 프로젝트 이름. 이 기기에만 저장돼요.</p>
+<div class="grid2"><label class="f"><span>키</span><input id="key" type="password" autocomplete="off" placeholder="SYNC_API_KEY"></label>
+<label class="f"><span>프로젝트</span><input id="project" placeholder="default" autocomplete="off"></label></div>
+<div class="btns"><button class="btn" id="saveKey">이 기기에 기억</button><button class="btn ghost" id="closeConnect">닫기</button></div>
+<p class="hint" id="iosHint" hidden>iPhone: 아래 공유 버튼 → "홈 화면에 추가"를 누르면 앱처럼 깔려요.</p>
+</section>
+
+<div data-page="home">
+<section class="card"><h2>AI 바로가기</h2><p class="lead">누르면 최신본을 복사하고 그 AI를 열어요. Claude는 커넥터로 직접 가져와서 '싱크 가져와' 한 줄만 복사해요.</p>
 <div class="ais">${shortcutLinks}</div>
-<label class="hint"><input id="copyOnOpen" type="checkbox" style="width:auto" checked> 열 때 최신본 복사(Claude는 '싱크 가져와' 한 줄)</label>
-
-<h2>1. 최신 핸드오프 가져오기</h2>
-<button id="load">불러오기</button><button id="copy" class="alt">복사</button>
-<textarea id="latest" readonly placeholder="불러오면 여기에 나옵니다. 복사해서 AI에 붙여넣으세요."></textarea>
-
-<h2>2. AI가 만든 블록 저장하기</h2>
-<textarea id="block" placeholder="---&#10;source: gemini&#10;project: default&#10;base: (가져온 핸드오프의 updated, 없었으면 none)&#10;---&#10;## 상태&#10;..."></textarea>
-<label><input id="force" type="checkbox" style="width:auto"> base 없이 저장(최신본을 확인하고 합쳤을 때만)</label><br>
-<button id="save">저장</button>
-
-<h2>3. 이전 버전</h2>
-<button id="histLoad" class="alt">목록 보기</button>
-<div id="histList"></div><button id="histMore" class="alt" hidden>더 보기</button>
-<div id="view" hidden>
-<h2 id="viewTitle"></h2>
-<button id="viewCopy" class="alt">복사</button><button id="viewDiff" class="alt">지금 것과 비교</button><button id="restore" class="danger">이 버전으로 되돌리기</button>
-<p id="diffNote" class="hint" hidden>빨강: 지금 최신본에만 있는 줄 · 초록: 이 버전에만 있는 줄</p>
-<div id="diff" hidden></div>
-<textarea id="viewText" readonly></textarea>
+<label class="check"><input id="copyOnOpen" type="checkbox" checked> 열 때 복사하기</label></section>
+<section class="card"><h2>최신 핸드오프</h2>
+<div class="meta" id="latestMeta"></div>
+<div class="btns"><button class="btn" id="load">새로 불러오기</button><button class="btn ghost" id="copy">복사</button></div>
+<textarea id="latest" readonly placeholder="불러오면 여기에 나와요. 끝에 웹 설정(체크포인트·분담 규칙)이 붙어 있어요."></textarea></section>
 </div>
+
+<div data-page="tasks" hidden>
+<section class="card"><h2>할 일 나누기</h2>
+<p class="lead">AI를 추가하고 칸에 할 일을 적으면 돼요. 같은 AI를 여러 번 넣어도 돼요. 각 AI는 가져올 때 자기 칸만 하고 끝나면 표시해서 저장해요.</p>
+<div class="sum" id="sum"></div>
+<div id="taskList"></div>
+<div class="adds" id="adds"></div>
+<div class="btns"><button class="btn ghost" id="taskReload">새로 불러오기</button></div>
+<p class="hint">칸에 적고 Enter(또는 다른 곳을 누르면) 바로 저장돼요. 빈 칸은 저장되지 않아요.</p></section>
+</div>
+
+<div data-page="save" hidden>
+<section class="card"><h2>AI가 만든 블록 저장</h2><p class="lead">ChatGPT·Gemini·Copilot·Grok이 준 블록을 붙여넣고 저장하세요. 그 사이 다른 AI가 저장했으면 알아서 합쳐요.</p>
+<textarea id="block" placeholder="---&#10;source: gemini&#10;project: default&#10;base: (가져온 핸드오프의 updated, 없었으면 none)&#10;---&#10;## 상태&#10;..."></textarea>
+<label class="check"><input id="force" type="checkbox"> base 없이 저장(최신본을 확인하고 합쳤을 때만)</label>
+<div class="btns"><button class="btn" id="save">저장</button></div></section>
+</div>
+
+<div data-page="hist" hidden>
+<section class="card"><h2>이전 버전</h2><p class="lead">저장할 때마다 남아요. 골라서 보고, 비교하고, 되돌릴 수 있어요.</p>
+<div class="btns"><button class="btn ghost" id="histLoad">목록 보기</button></div>
+<div class="hist" id="histList"></div><div class="btns"><button class="btn ghost" id="histMore" hidden>더 보기</button></div></section>
+<section class="card" id="view" hidden><h2 id="viewTitle"></h2>
+<div class="btns"><button class="btn ghost" id="viewCopy">복사</button><button class="btn ghost" id="viewDiff">지금 것과 비교</button><button class="btn danger" id="restore">이 버전으로 되돌리기</button></div>
+<p id="diffNote" class="hint" hidden>빨강: 지금 최신본에만 있는 줄 · 초록: 이 버전에만 있는 줄</p>
+<pre class="box" id="diff" hidden></pre>
+<textarea id="viewText" readonly></textarea></section>
+</div>
+
+<div data-page="settings" hidden>
+<section class="card"><h2>설정</h2><p class="lead">여기서 바꾸면 AI가 다음에 가져올 때 바로 적용돼요. 지침을 다시 붙여넣을 필요가 없어요.</p>
+<label class="f"><span>미리 저장(체크포인트)</span></label>
+<div class="cps" id="cps"></div>
+<label class="f"><span>AI별 잘하는 일(담당 정할 때 참고)</span></label>
+<div class="roles" id="roles"></div>
+<p class="hint">비워 두면 그 AI는 쓰지 않는 걸로 알려 줘요.</p>
+<label class="f" style="margin-top:12px"><span>모든 AI에게 추가로 할 말(선택, 1,000자까지)</span><textarea id="extra" style="min-height:90px;font-family:inherit;font-size:14px" placeholder="예: 답은 한국어로, 코드 주석도 한국어로"></textarea></label>
+<div class="btns"><button class="btn" id="setSave">설정 저장</button><button class="btn ghost" id="setDefault">기본값으로</button></div>
+<label class="f"><span>AI에게 붙는 글 미리 보기</span></label><pre class="box" id="setPreview"></pre></section>
+</div>
+
+<div data-page="guide" hidden>
+<section class="card"><h2>지침 만들기</h2><p class="lead">이 Worker 주소와 지금 설정을 채운 지침을 만들어요. 키는 들어가지 않아요. 처음 한 번만 붙여넣으면 이후 설정은 자동이에요.</p>
+<div class="seg" id="guideSeg"></div>
+<p class="hint" id="guideHow"></p>
+<textarea id="guideText" readonly></textarea>
+<div class="count" id="guideCount"></div>
+<div class="btns"><button class="btn" id="guideCopy">복사</button><button class="btn ghost" id="guideDown" hidden>파일 받기</button></div>
+<div id="guideExtraBox" hidden><label class="f"><span>Actions 스키마</span></label><textarea id="guideExtra" readonly></textarea>
+<div class="btns"><button class="btn ghost" id="guideExtraCopy">스키마 복사</button></div></div></section>
+</div>
+</main></div>
 <div id="msg" role="status"></div>
 <script>
 ${lineDiff.toString()}
+${fillTemplate.toString()}
+${zipStore.toString()}
+var SHORTCUTS = ${JSON.stringify(SHORTCUTS)};
 var $ = function (id) { return document.getElementById(id); };
 var NL = String.fromCharCode(10);
+var AIS = ["claude", "gpt", "gemini", "copilot", "grok"];
+var NAMES = { claude: "Claude", gpt: "ChatGPT", gemini: "Gemini", copilot: "Copilot", grok: "Grok", web: "웹" };
+var COLORS = {}; SHORTCUTS.forEach(function (s) { COLORS[s.src] = s.color; });
 var params = new URLSearchParams(location.search);
-var latestUpdated = null, hist = [], shown = 0, sel = null;
+var latestUpdated = null, hist = [], shown = 0, sel = null, board = { tasks: [] }, drafts = [], draftId = 0, settings = null, defaults = null, templates = null, guideId = "chatgpt", msgTimer = null;
 $("key").value = localStorage.getItem("aiSyncKey") || "";
 $("project").value = params.get("project") || localStorage.getItem("aiSyncProject") || "";
 $("copyOnOpen").checked = localStorage.getItem("aiSyncCopyOnOpen") !== "0";
-function msg(t) { $("msg").textContent = t; }
-function hdr() { return { authorization: "Bearer " + $("key").value.trim() }; }
+function msg(t, stay) { clearTimeout(msgTimer); $("msg").textContent = t || ""; if (t && !stay) msgTimer = setTimeout(function () { $("msg").textContent = ""; }, 6000); }
+function hdr(json) { var h = { authorization: "Bearer " + $("key").value.trim() }; if (json) h["content-type"] = "application/json"; return h; }
 function proj() { return $("project").value.trim() || "default"; }
 function hasKey() { return !!$("key").value.trim(); }
+function needKey() { if (hasKey()) return false; $("connect").hidden = false; msg("키를 넣고 '이 기기에 기억'을 누르세요."); return true; }
 function updOf(md) { var m = /^updated: (.+)$/m.exec(md || ""); return m ? m[1].trim() : null; }
-function fmt(iso) { var d = new Date(iso); return isNaN(d) ? String(iso) : d.toLocaleString("ko-KR", { month: "long", day: "numeric", weekday: "short", hour: "numeric", minute: "2-digit", second: "2-digit" }); }
+function srcOf(md) { var m = /^source: (.+)$/m.exec(md || ""); return m ? m[1].trim() : null; }
+function fmt(iso) { var d = new Date(iso); return isNaN(d) ? String(iso) : d.toLocaleString("ko-KR", { month: "long", day: "numeric", weekday: "short", hour: "numeric", minute: "2-digit" }); }
 function pageLink() { return location.origin + "/?project=" + encodeURIComponent(proj()); }
+function name(s) { return NAMES[s] || s || "담당 없음"; }
+function el(tag, cls, text) { var e = document.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; return e; }
+function dot(ai) { var d = el("i", "dot"); d.style.background = COLORS[ai] || "#9aa3b2"; return d; }
+function stripSettings(t) { var i = String(t || "").indexOf(NL + "## ai-sync 설정"); return (i < 0 ? String(t || "") : t.slice(0, i)).replace(/\s+$/, "") + NL; }
+async function api(path, opt) {
+  var r = await fetch(path, opt || { headers: hdr() });
+  var d = await r.json().catch(function () { return {}; });
+  if (!r.ok) throw new Error(r.status === 401 ? "키가 맞지 않아요." : (d.error || "오류 " + r.status));
+  return d;
+}
 
+// ---- 탭 ----
+var loaded = {};
+function showTab(t) {
+  if (!document.querySelector('[data-page="' + t + '"]')) t = "home";
+  document.querySelectorAll("[data-page]").forEach(function (p) { p.hidden = p.dataset.page !== t; });
+  document.querySelectorAll("#tabs button").forEach(function (b) { b.classList.toggle("on", b.dataset.tab === t); });
+  if (location.hash.slice(1) !== t) history.replaceState(null, "", location.pathname + location.search + "#" + t);
+  if (!hasKey() && t !== "guide") return;
+  if (t === "tasks" && !loaded.tasks) loadTasks();
+  if (t === "settings" && !loaded.settings) loadSettings();
+  if (t === "guide" && !loaded.guide) loadGuide();
+}
+document.querySelectorAll("#tabs button").forEach(function (b) { b.onclick = function () { showTab(b.dataset.tab); }; });
+
+// ---- 연결 ----
+function setProjName() { $("projName").textContent = proj(); }
+setProjName();
+$("projChip").onclick = function () { $("connect").hidden = !$("connect").hidden; };
+$("closeConnect").onclick = function () { $("connect").hidden = true; };
+$("saveKey").onclick = function () {
+  localStorage.setItem("aiSyncKey", $("key").value.trim());
+  localStorage.setItem("aiSyncProject", $("project").value.trim());
+  $("connect").hidden = true; loaded = {};
+  msg("이 기기에 기억했어요. 공용 PC에서는 쓰지 마세요.");
+  load(true); showTab(location.hash.slice(1) || "home");
+};
+$("project").onchange = function () {
+  setProjName(); $("latest").value = ""; $("latestMeta").textContent = ""; latestUpdated = null;
+  $("histList").textContent = ""; $("histMore").hidden = true; $("view").hidden = true; drafts = []; loaded.tasks = false;
+  if (hasKey()) { load(true); var cur = location.hash.slice(1); if (cur === "tasks") loadTasks(); }
+};
+
+// ---- 최신본 ----
 async function getLatest() {
   var r = await fetch("/latest?format=md&project=" + encodeURIComponent(proj()), { headers: hdr() });
   var t = await r.text();
-  if (r.status === 404) return { none: true };
+  if (r.status === 404) return { none: true, text: /^NONE/.test(t) ? t : "" };
   if (!r.ok) throw new Error(r.status === 401 ? "키가 맞지 않아요." : "오류 " + r.status + ": " + t);
   return { text: t };
 }
+function setLatest(x) {
+  $("latest").value = x.text || "";
+  var m = $("latestMeta"); m.textContent = "";
+  if (x.none) { latestUpdated = "none"; m.appendChild(el("span", "pill gray", "아직 저장된 핸드오프 없음")); return; }
+  latestUpdated = updOf(x.text);
+  var s = srcOf(x.text);
+  var p = el("span", "pill"); p.textContent = fmt(latestUpdated); m.appendChild(p);
+  if (s) { var q = el("span", "pill gray"); q.appendChild(dot(s)); q.appendChild(document.createTextNode(" " + name(s) + "가 저장")); q.style.display = "inline-flex"; q.style.alignItems = "center"; m.appendChild(q); }
+}
 async function load(quiet) {
-  if (!hasKey()) { msg("키를 넣어 주세요."); return; }
+  if (needKey()) return;
   if (!quiet) msg("불러오는 중...");
   try {
-    var x = await getLatest();
-    if (x.none) { $("latest").value = ""; latestUpdated = "none"; msg("아직 저장된 핸드오프가 없어요. 블록의 base는 none으로 쓰세요."); return; }
-    $("latest").value = x.text; latestUpdated = updOf(x.text);
-    msg(quiet ? "최신본(" + fmt(latestUpdated) + ")을 불러왔어요. 바로가기를 누르면 복사하고 열어요." : "불러왔어요. 복사해서 AI에 붙여넣으세요.");
+    var x = await getLatest(); setLatest(x);
+    if (!quiet) msg(x.none ? "아직 저장된 핸드오프가 없어요. 블록의 base는 none으로 쓰세요." : "불러왔어요. 복사해서 AI에 붙여넣으세요.");
   } catch (e) { msg(e.message); }
 }
 function fallbackCopy(t, ok) {
@@ -615,62 +1210,145 @@ function copyText(t, ok) {
   if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(t).then(function () { msg(ok); }, function () { fallbackCopy(t, ok); });
   else fallbackCopy(t, ok);
 }
-
-$("saveKey").onclick = function () {
-  localStorage.setItem("aiSyncKey", $("key").value.trim());
-  localStorage.setItem("aiSyncProject", $("project").value.trim());
-  msg("이 기기에 기억했어요. 공용 PC에서는 쓰지 마세요.");
-};
-$("project").onchange = function () { $("latest").value = ""; latestUpdated = null; $("histList").textContent = ""; $("histMore").hidden = true; $("view").hidden = true; if (hasKey()) load(true); };
 $("copyOnOpen").onchange = function () { localStorage.setItem("aiSyncCopyOnOpen", $("copyOnOpen").checked ? "1" : "0"); };
 $("load").onclick = function () { load(false); };
-$("copy").onclick = function () { if ($("latest").value) copyText($("latest").value, "복사했어요."); else msg("먼저 불러오기를 누르세요."); };
+$("copy").onclick = function () { if ($("latest").value) copyText($("latest").value, "복사했어요."); else msg("먼저 새로 불러오기를 누르세요."); };
 
 // 바로가기: 링크는 그대로 열리고(앱이 깔려 있으면 앱으로), 누르는 순간 복사한다.
 document.querySelectorAll("a.ai").forEach(function (a) {
   a.addEventListener("click", function () {
     if (!$("copyOnOpen").checked) return;
-    var name = a.dataset.ai;
+    var nm = a.dataset.ai;
     if (a.dataset.pull) {
       var p = proj();
-      copyText("싱크 가져와" + (p !== "default" ? " (프로젝트 " + p + ")" : ""), "'싱크 가져와'를 복사했어요. " + name + " 입력창에 붙여넣으세요.");
+      copyText("싱크 가져와" + (p !== "default" ? " (프로젝트 " + p + ")" : ""), "'싱크 가져와'를 복사했어요. " + nm + " 입력창에 붙여넣으세요.");
       return;
     }
     var t = $("latest").value;
-    var ok = "최신본을 복사했어요. " + name + " 입력창에 붙여넣으세요.";
+    var ok = "최신본을 복사했어요. " + nm + " 입력창에 붙여넣으세요.";
     if (t) { copyText(t, ok); return; }
     if (hasKey() && window.ClipboardItem && navigator.clipboard && navigator.clipboard.write) {
       var blob = getLatest().then(function (x) {
-        if (x.none) throw new Error("none");
-        $("latest").value = x.text; latestUpdated = updOf(x.text);
+        setLatest(x);
+        if (!x.text) throw new Error("none");
         return new Blob([x.text], { type: "text/plain" });
       });
-      navigator.clipboard.write([new ClipboardItem({ "text/plain": blob })]).then(function () { msg(ok); }, function () { msg("복사하지 못했어요. 1번에서 불러온 뒤 다시 눌러 주세요."); });
+      navigator.clipboard.write([new ClipboardItem({ "text/plain": blob })]).then(function () { msg(ok); }, function () { msg("복사하지 못했어요. 홈에서 새로 불러오기를 누른 뒤 다시 눌러 주세요."); });
       return;
     }
     msg("최신본을 아직 안 불러와서 복사하지 않았어요.");
   });
 });
 
+// ---- 블록 저장 ----
 $("save").onclick = async function () {
-  msg("저장하는 중...");
+  if (needKey()) return;
+  msg("저장하는 중...", true);
   var r = await fetch("/paste?project=" + encodeURIComponent(proj()) + ($("force").checked ? "&force=1" : ""), { method: "POST", headers: Object.assign({ "content-type": "text/plain; charset=utf-8" }, hdr()), body: $("block").value });
   var d = await r.json().catch(function () { return {}; });
   if (r.ok) {
-    $("block").value = "";
+    $("block").value = ""; loaded.tasks = false;
     await load(true);
-    msg("저장했어요. updated: " + d.updated + NL + "불러오는 곳: " + (d.page || pageLink()) + NL + "다른 AI에서 이어가면 됩니다.");
-  } else msg("저장 안 됨 (" + r.status + "): " + (d.error || ""));
+    var extra = (d.merged ? NL + "그 사이 다른 저장이 있어서 합쳐서 저장했어요." : "") + (d.kept ? NL + "블록에 빠진 다른 AI 할 일 " + d.kept + "개는 그대로 남겨 뒀어요." : "");
+    msg("저장했어요. " + fmt(d.updated) + extra + NL + "불러오는 곳: " + (d.page || pageLink()), true);
+  } else msg("저장 안 됨 (" + r.status + "): " + (d.error || ""), true);
 };
 
+// ---- 할 일 나누기 ----
+async function loadTasks() {
+  if (needKey()) return;
+  try { setBoard(await api("/tasks?project=" + encodeURIComponent(proj()))); loaded.tasks = true; }
+  catch (e) { msg(e.message); }
+}
+function setBoard(d) { board = d || { tasks: [] }; renderBoard(); }
+function ownerSelect(value, withNone) {
+  var s = el("select"); s.setAttribute("aria-label", "담당 AI");
+  AIS.forEach(function (a) { var o = el("option", null, NAMES[a]); o.value = a; s.appendChild(o); });
+  if (withNone) { var o = el("option", null, "담당 없음"); o.value = "none"; s.appendChild(o); }
+  s.value = value || "none";
+  return s;
+}
+function renderBoard() {
+  var tasks = board.tasks || [];
+  var sum = $("sum"); sum.textContent = "";
+  AIS.forEach(function (a) {
+    var mine = tasks.filter(function (t) { return t.owner === a; });
+    var open = mine.filter(function (t) { return t.status === "open"; }).length;
+    var done = mine.filter(function (t) { return t.status === "done"; }).length;
+    if (!mine.length) return;
+    var c = el("div"); var b = el("b"); b.appendChild(dot(a)); b.appendChild(document.createTextNode(NAMES[a])); c.appendChild(b);
+    c.appendChild(el("small", null, "남은 일 " + open + " · 끝 " + done)); sum.appendChild(c);
+  });
+  sum.hidden = !sum.children.length;
+  if (!tasks.length && !drafts.length) drafts.push({ id: ++draftId, owner: "claude", text: "" });
+  var list = $("taskList"); list.textContent = "";
+  tasks.forEach(function (t) { list.appendChild(taskRow(t)); });
+  drafts.forEach(function (d) { list.appendChild(draftRow(d)); });
+  var adds = $("adds"); adds.textContent = "";
+  adds.appendChild(el("span", "hint", "AI 추가:"));
+  AIS.forEach(function (a) {
+    var b = el("button"); b.type = "button"; b.appendChild(dot(a)); b.appendChild(document.createTextNode("+ " + NAMES[a]));
+    b.onclick = function () { var d = { id: ++draftId, owner: a, text: "" }; drafts.push(d); renderBoard(); var inp = document.querySelector('[data-draft="' + d.id + '"]'); if (inp) inp.focus(); };
+    adds.appendChild(b);
+  });
+}
+async function taskOp(op) {
+  try {
+    var d = await api("/task", { method: "POST", headers: hdr(true), body: JSON.stringify(Object.assign({ project: proj() }, op)) });
+    setBoard(d); latestUpdated = d.updated; $("latest").value = ""; return true;
+  } catch (e) { msg(e.message, true); return false; }
+}
+function onEnter(inp) { inp.addEventListener("keydown", function (e) { if (e.key === "Enter" && !e.isComposing) { e.preventDefault(); inp.blur(); } }); }
+function taskRow(t) {
+  var row = el("div", "task" + (t.status === "done" ? " is-done" : t.status === "cancel" ? " is-cancel" : ""));
+  row.appendChild(dot(t.owner));
+  var s = ownerSelect(t.owner, !t.owner); row.appendChild(s);
+  s.onchange = function () { taskOp({ op: "set", key: t.key, owner: s.value }); };
+  var inp = el("input"); inp.type = "text"; inp.value = t.text; inp.maxLength = 300; row.appendChild(inp);
+  onEnter(inp);
+  inp.addEventListener("change", function () {
+    var v = inp.value.trim();
+    if (v === t.text) return;
+    if (!v) { inp.value = t.text; msg("지우려면 오른쪽 ×를 누르세요."); return; }
+    taskOp({ op: "set", key: t.key, text: v });
+  });
+  var dl = el("label", "done"); var cb = el("input"); cb.type = "checkbox"; cb.checked = t.status === "done";
+  dl.appendChild(cb); dl.appendChild(document.createTextNode(t.status === "cancel" ? "취소됨" : "끝")); row.appendChild(dl);
+  cb.onchange = function () { taskOp({ op: "set", key: t.key, status: cb.checked ? "done" : "open" }); };
+  var x = el("button", "x", "×"); x.type = "button"; x.title = "지우기"; row.appendChild(x);
+  x.onclick = function () { if (confirm("이 할 일을 지울까요?" + NL + t.text)) taskOp({ op: "remove", key: t.key }); };
+  if (t.result) row.appendChild(el("div", "res", "→ " + t.result));
+  return row;
+}
+function draftRow(d) {
+  var row = el("div", "task draft");
+  var dd = dot(d.owner); row.appendChild(dd);
+  var s = ownerSelect(d.owner, false); row.appendChild(s);
+  s.onchange = function () { d.owner = s.value; dd.style.background = COLORS[d.owner]; };
+  var inp = el("input"); inp.type = "text"; inp.value = d.text; inp.maxLength = 300; inp.placeholder = "할 일을 적고 Enter"; inp.dataset.draft = d.id; row.appendChild(inp);
+  onEnter(inp);
+  inp.oninput = function () { d.text = inp.value; };
+  inp.addEventListener("change", async function () {
+    var v = inp.value.trim();
+    if (!v || d.busy) return;
+    d.busy = true;
+    var ok = await taskOp({ op: "add", owner: d.owner, text: v });
+    d.busy = false;
+    if (ok) { drafts = drafts.filter(function (x) { return x !== d; }); renderBoard(); msg(NAMES[d.owner] + "에게 맡겼어요."); }
+  });
+  row.appendChild(el("span"));
+  var x = el("button", "x", "×"); x.type = "button"; x.title = "칸 빼기"; row.appendChild(x);
+  x.onclick = function () { drafts = drafts.filter(function (y) { return y !== d; }); renderBoard(); };
+  return row;
+}
+$("taskReload").onclick = loadTasks;
+
 // ---- 이전 버전 ----
-function sourceName(s) { return { claude: "Claude", gpt: "ChatGPT", gemini: "Gemini", copilot: "Copilot", grok: "Grok" }[s] || s; }
 async function loadHistory() {
-  if (!hasKey()) { msg("키를 넣어 주세요."); return; }
+  if (needKey()) return;
   msg("이전 버전 목록을 불러오는 중...");
-  var r = await fetch("/history?project=" + encodeURIComponent(proj()), { headers: hdr() });
-  var d = await r.json().catch(function () { return {}; });
-  if (!r.ok) { msg("오류 " + r.status + ": " + (d.error || "")); return; }
+  var d;
+  try { d = await api("/history?project=" + encodeURIComponent(proj())); } catch (e) { msg(e.message); return; }
   hist = d.items || []; latestUpdated = d.updated || "none";
   shown = 0; sel = null; $("histList").textContent = ""; $("view").hidden = true;
   if (!hist.length) { $("histMore").hidden = true; msg("이전 버전이 없어요."); return; }
@@ -679,9 +1357,10 @@ async function loadHistory() {
 }
 function more() {
   hist.slice(shown, shown + 30).forEach(function (it) {
-    var b = document.createElement("button");
-    b.textContent = fmt(it.time) + " · " + sourceName(it.source);
-    if (it.current) { var s = document.createElement("span"); s.className = "tag"; s.textContent = "지금 최신"; b.appendChild(s); }
+    var b = el("button"); b.type = "button";
+    b.appendChild(dot(it.source));
+    b.appendChild(el("span", null, fmt(it.time) + " · " + name(it.source)));
+    if (it.current) b.appendChild(el("span", "pill", "지금 최신"));
     b.onclick = function () { view(it, b); };
     $("histList").appendChild(b);
   });
@@ -690,12 +1369,11 @@ function more() {
 }
 async function view(it, btn) {
   msg("불러오는 중...");
-  var r = await fetch("/item?path=" + encodeURIComponent(it.path), { headers: hdr() });
-  var d = await r.json().catch(function () { return {}; });
-  if (!r.ok) { msg("오류 " + r.status + ": " + (d.error || "")); return; }
+  var d;
+  try { d = await api("/item?path=" + encodeURIComponent(it.path)); } catch (e) { msg(e.message); return; }
   sel = it; sel.content = d.content;
   document.querySelectorAll("#histList button").forEach(function (x) { x.classList.toggle("on", x === btn); });
-  $("viewTitle").textContent = fmt(it.time) + " · " + sourceName(it.source) + (it.current ? " (지금 최신)" : "");
+  $("viewTitle").textContent = fmt(it.time) + " · " + name(it.source) + (it.current ? " (지금 최신)" : "");
   $("viewText").value = d.content;
   $("restore").disabled = !!it.current;
   $("diff").hidden = true; $("diffNote").hidden = true;
@@ -708,16 +1386,13 @@ $("viewCopy").onclick = function () { if (sel) copyText(sel.content, "이 버전
 $("viewDiff").onclick = async function () {
   if (!sel) return;
   if (!$("latest").value) await load(true);
-  var cur = $("latest").value;
-  if (!cur) { msg("비교할 최신본이 없어요."); return; }
-  var diff = lineDiff(cur, sel.content);
+  if (latestUpdated === "none" || !$("latest").value) { msg("비교할 최신본이 없어요."); return; }
+  var diff = lineDiff(stripSettings($("latest").value), stripSettings(sel.content));
   var box = $("diff"); box.textContent = "";
   if (!diff) { msg("너무 길어서 비교하지 못했어요."); return; }
   var changed = 0;
   diff.forEach(function (x) {
-    var line = document.createElement("div");
-    line.className = x[0] === "-" ? "del" : x[0] === "+" ? "add" : "same";
-    line.textContent = x[0] + " " + x[1];
+    var line = el("div", x[0] === "-" ? "del" : x[0] === "+" ? "add" : "same", x[0] + " " + x[1]);
     if (x[0] !== " ") changed++;
     box.appendChild(line);
   });
@@ -726,17 +1401,102 @@ $("viewDiff").onclick = async function () {
 };
 $("restore").onclick = async function () {
   if (!sel || sel.current) return;
-  if (!confirm(fmt(sel.time) + " (" + sourceName(sel.source) + ") 버전을 다시 최신본으로 저장할까요?" + NL + "지금 최신본은 지워지지 않고 이전 버전 목록에 남아요.")) return;
-  msg("되돌리는 중...");
-  var r = await fetch("/restore", { method: "POST", headers: Object.assign({ "content-type": "application/json" }, hdr()), body: JSON.stringify({ project: proj(), path: sel.path, base_updated: latestUpdated || "none" }) });
+  if (!confirm(fmt(sel.time) + " (" + name(sel.source) + ") 버전을 다시 최신본으로 저장할까요?" + NL + "지금 최신본은 지워지지 않고 이전 버전 목록에 남아요.")) return;
+  msg("되돌리는 중...", true);
+  var r = await fetch("/restore", { method: "POST", headers: hdr(true), body: JSON.stringify({ project: proj(), path: sel.path, base_updated: latestUpdated || "none" }) });
   var d = await r.json().catch(function () { return {}; });
   if (r.ok) {
-    await loadHistory(); await load(true);
-    msg("되돌렸어요. 새 updated: " + d.updated + NL + "불러오는 곳: " + (d.page || pageLink()));
+    loaded.tasks = false; await loadHistory(); await load(true);
+    msg("되돌렸어요. " + fmt(d.updated) + NL + "불러오는 곳: " + (d.page || pageLink()), true);
   } else if (r.status === 409) {
     await loadHistory();
-    msg("그 사이 새로 저장된 게 있어요. 목록을 다시 불러왔으니 확인하고 다시 해 보세요.");
-  } else msg("되돌리지 못했어요 (" + r.status + "): " + (d.error || ""));
+    msg("그 사이 새로 저장된 게 있어요. 목록을 다시 불러왔으니 확인하고 다시 해 보세요.", true);
+  } else msg("되돌리지 못했어요 (" + r.status + "): " + (d.error || ""), true);
+};
+
+// ---- 설정 ----
+var CP_HELP = { "매단계": "작업 하나 끝날 때마다 저장", "큰단계": "큰 덩어리가 끝날 때마다 저장", "한도근처": "대화가 길어졌을 때만 저장", "끔": "미리 저장 안 함" };
+function fillSettings(s) {
+  var cps = $("cps"); cps.textContent = "";
+  Object.keys(CP_HELP).forEach(function (k) {
+    var l = el("label"); var r = el("input"); r.type = "radio"; r.name = "cp"; r.value = k; r.checked = s.checkpoint === k;
+    l.appendChild(r); l.appendChild(document.createTextNode(k)); l.appendChild(el("small", null, CP_HELP[k])); cps.appendChild(l);
+  });
+  var roles = $("roles"); roles.textContent = "";
+  AIS.forEach(function (a) {
+    var row = el("div", "rrow"); var sp = el("span"); sp.appendChild(dot(a)); sp.appendChild(document.createTextNode(NAMES[a])); row.appendChild(sp);
+    var inp = el("input"); inp.type = "text"; inp.maxLength = 120; inp.value = (s.roles || {})[a] || ""; inp.dataset.role = a; inp.placeholder = "비우면 쓰지 않음"; row.appendChild(inp);
+    roles.appendChild(row);
+  });
+  $("extra").value = s.extra || "";
+}
+function readSettingsForm() {
+  var cp = document.querySelector('input[name="cp"]:checked');
+  var roles = {};
+  document.querySelectorAll("[data-role]").forEach(function (i) { roles[i.dataset.role] = i.value.trim(); });
+  return { checkpoint: cp ? cp.value : "큰단계", roles: roles, extra: $("extra").value };
+}
+async function loadSettings() {
+  if (needKey()) return;
+  try {
+    var d = await api("/settings");
+    settings = d.settings; defaults = d.defaults; fillSettings(settings); $("setPreview").textContent = d.preview || ""; loaded.settings = true;
+    if (templates) renderGuide();
+  } catch (e) { msg(e.message); }
+}
+$("setSave").onclick = async function () {
+  if (needKey()) return;
+  try {
+    var d = await api("/settings", { method: "PUT", headers: hdr(true), body: JSON.stringify({ settings: readSettingsForm() }) });
+    settings = d.settings; fillSettings(settings); $("setPreview").textContent = d.preview || ""; $("latest").value = "";
+    if (templates) renderGuide();
+    msg("저장했어요. AI가 다음에 가져올 때부터 적용돼요.");
+  } catch (e) { msg(e.message, true); }
+};
+$("setDefault").onclick = function () { if (defaults) { fillSettings(defaults); msg("기본값을 채웠어요. '설정 저장'을 눌러야 적용돼요."); } };
+
+// ---- 지침 만들기 ----
+async function loadGuide() {
+  try {
+    if (!templates) templates = (await api("/templates")).templates || [];
+    if (!settings && hasKey()) { try { var d = await api("/settings"); settings = d.settings; defaults = d.defaults; } catch (e) {} }
+    loaded.guide = true; renderGuide();
+  } catch (e) { msg(e.message); }
+}
+function curTemplate() { return (templates || []).filter(function (t) { return t.id === guideId; })[0] || (templates || [])[0]; }
+function renderGuide() {
+  var seg = $("guideSeg"); seg.textContent = "";
+  (templates || []).forEach(function (t) {
+    var b = el("button"); b.type = "button"; b.className = t.id === guideId ? "on" : "";
+    var src = { chatgpt: "gpt", "gpt-actions": "gpt" }[t.id] || t.id;
+    b.appendChild(dot(src)); b.appendChild(document.createTextNode(t.name));
+    b.onclick = function () { guideId = t.id; renderGuide(); };
+    seg.appendChild(b);
+  });
+  var t = curTemplate(); if (!t) return;
+  var f = fillTemplate(t, location.origin, settings && settings.checkpoint);
+  $("guideHow").textContent = t.how;
+  $("guideText").value = f.text;
+  var n = Array.from(f.text).length;
+  var c = $("guideCount"); c.textContent = n.toLocaleString("ko-KR") + "자" + (t.limit ? " / " + t.limit.toLocaleString("ko-KR") + "자까지" : ""); c.classList.toggle("over", !!t.limit && n > t.limit);
+  $("guideDown").hidden = !t.download;
+  $("guideDown").textContent = t.kind === "zip" ? "스킬 zip 받기" : "파일 받기";
+  $("guideExtraBox").hidden = !f.extra; $("guideExtra").value = f.extra;
+}
+function download(name, bytes, type) {
+  var a = el("a"); a.href = URL.createObjectURL(new Blob([bytes], { type: type })); a.download = name;
+  document.body.appendChild(a); a.click(); setTimeout(function () { URL.revokeObjectURL(a.href); a.remove(); }, 1000);
+}
+$("guideCopy").onclick = function () { var t = curTemplate(); if (t) copyText($("guideText").value, t.name + " 지침을 복사했어요. " + t.how); };
+$("guideExtraCopy").onclick = function () { copyText($("guideExtra").value, "스키마를 복사했어요."); };
+$("guideDown").onclick = function () {
+  var t = curTemplate(); if (!t || !t.download) return;
+  var data = new TextEncoder().encode($("guideText").value);
+  if (t.kind === "zip") {
+    var dir = t.zipPath.split("/")[0] + "/";
+    download(t.download, zipStore([{ name: dir }, { name: t.zipPath, data: data }]), "application/zip");
+  } else download(t.download, data, "text/markdown");
+  msg(t.download + "를 받았어요. " + t.how);
 };
 
 // ---- 홈 화면 앱 ----
@@ -746,7 +1506,8 @@ $("install").onclick = async function () { if (!installEvt) return; installEvt.p
 var standalone = (window.matchMedia && matchMedia("(display-mode: standalone)").matches) || navigator.standalone;
 if (!standalone && /iPhone|iPad|iPod/.test(navigator.userAgent)) $("iosHint").hidden = false;
 if ("serviceWorker" in navigator) navigator.serviceWorker.register("/sw.js").catch(function () {});
-if (hasKey()) load(true); else msg("키를 넣고 '이 기기에 기억'을 누르세요.");
+if (hasKey()) load(true); else { $("connect").hidden = false; msg("키를 넣고 '이 기기에 기억'을 누르세요.", true); }
+showTab(location.hash.slice(1) || "home");
 </script></body></html>`;
 
 // ---- server/worker.js ----
@@ -767,6 +1528,9 @@ if (hasKey()) load(true); else msg("키를 넣고 '이 기기에 기억'을 누�
 
 
 
+
+
+const VERSION = "1.6.0";
 
 const jsonRes = (obj, status = 200) =>
   new Response(JSON.stringify(obj), { status, headers: { "content-type": "application/json; charset=utf-8" } });
@@ -819,7 +1583,7 @@ async function restoreVersion(gh, body) {
   const oldUpdated = parseUpdated(item.content) || info.time;
   const note = `되돌림: ${oldUpdated} 버전을 다시 최신본으로(되돌리기 전 최신: ${body.base_updated})`;
   const next = { ...old, project, base_updated: String(body.base_updated), context: [old.context, note].filter(Boolean).join("\n") };
-  return gh.saveHandoff(next, { message: `sync: restore ${oldUpdated} (${project})` });
+  return gh.saveHandoff(next, { message: `sync: restore ${oldUpdated} (${project})`, merge: false, guard: false });
 }
 
 // ---------- Claude·Grok 커넥터(MCP, Streamable HTTP의 JSON 응답 방식) ----------
@@ -828,20 +1592,22 @@ const FIELD_SCHEMA = Object.fromEntries(
     k,
     k === "summary" || k === "context"
       ? { type: "string", description: t }
-      : { type: "array", items: { type: "string" }, description: t },
+      : k === "tasks"
+        ? { type: "array", items: { type: "string" }, description: "분담(AI별 할 일). 한 줄씩 '[ ] gemini: 할 일', 끝나면 '[x] gemini: 할 일 → 결과'. 남의 몫은 그대로 둔다" }
+        : { type: "array", items: { type: "string" }, description: t },
   ]),
 );
 
 const TOOLS = [
   {
     name: "sync_pull",
-    description: "프로젝트의 최신 핸드오프 본문을 가져온다. 본문의 updated 값을 기억해 두었다가 sync_push의 base_updated로 쓴다. 없으면 NONE.",
+    description: "프로젝트의 최신 핸드오프 본문을 가져온다. 본문의 updated 값을 기억해 두었다가 sync_push의 base_updated로 쓴다. 없으면 NONE. 끝의 '## ai-sync 설정'은 웹에서 정한 최신 설정이라 지침보다 우선해 따르고 핸드오프에는 옮겨 적지 않는다.",
     inputSchema: { type: "object", properties: { project: { type: "string" } } },
   },
   {
     name: "sync_push",
     description:
-      "핸드오프를 저장한다(최신본+이력, 커밋 하나). 먼저 sync_pull로 읽고 유효한 항목을 합쳐서 보낸다. base_updated는 읽은 updated, 없었으면 none. 409면 다시 가져와 합친다.",
+      "핸드오프를 저장한다(최신본+이력, 커밋 하나). 먼저 sync_pull로 읽고 유효한 항목을 합쳐서 보낸다. base_updated는 읽은 updated, 없었으면 none. 그 사이 다른 AI가 저장했으면 서버가 자동으로 합친다. 409면 다시 가져와 합친다.",
     inputSchema: {
       type: "object",
       required: ["summary", "base_updated"],
@@ -877,13 +1643,13 @@ const TOOLS = [
 async function callTool(gh, name, a = {}, origin = "") {
   switch (name) {
     case "sync_pull": {
-      const item = await gh.read(handoffPath(a.project));
-      return item ? item.content : "NONE";
+      const [item, settings] = await Promise.all([gh.read(handoffPath(a.project)), gh.readSettings()]);
+      return withSettings(item ? item.content : "NONE", settings);
     }
     case "sync_push": {
-      const r = await gh.saveHandoff({ ...a, source: a.source || "claude" });
+      const r = await gh.saveHandoff(aiSource({ ...a, source: a.source || "claude" }));
       // 저장 뒤 대화창에 보여 줄 "불러오는 곳" 링크(키 없음. 페이지가 기기에 기억한 키를 쓴다).
-      return `OK updated=${r.updated} path=${r.path}\n불러오는 곳: ${pageUrl(origin, a.project)}`;
+      return `OK updated=${r.updated} path=${r.path}${saveNote(r)}\n불러오는 곳: ${pageUrl(origin, a.project)}`;
     }
     case "sync_list":
       return (await gh.listUnder(a.prefix || "")).map((i) => `${i.type === "dir" ? "d" : "f"} ${i.path}`).join("\n") || "(비어 있음)";
@@ -899,6 +1665,15 @@ async function callTool(gh, name, a = {}, origin = "") {
       throw new SyncError(400, `알 수 없는 도구: ${name}`);
   }
 }
+
+// 자동 합침·되살림을 AI에게 한 줄로 알린다.
+// AI 저장의 source는 AI 다섯 중 하나(web은 웹 페이지의 분담 고치기만 쓴다).
+function aiSource(body) {
+  if (!SOURCES.includes(body?.source)) throw new SyncError(400, `source는 ${SOURCES.join(", ")} 중 하나`);
+  return body;
+}
+const saveNote = (r) =>
+  (r.merged ? " (그 사이 다른 AI 저장과 자동으로 합침)" : "") + (r.kept ? ` (다른 AI의 안 끝난 할 일 ${r.kept}개는 지우지 않고 남김)` : "");
 
 const MCP_VERSIONS = ["2025-11-25", "2025-06-18", "2025-03-26"];
 
@@ -919,8 +1694,8 @@ async function handleMcp(req, env, origin) {
       return ok({
         protocolVersion: MCP_VERSIONS.includes(want) ? want : MCP_VERSIONS[0],
         capabilities: { tools: {} },
-        serverInfo: { name: "ai-sync", version: "1.5.0" },
-        instructions: "Claude·ChatGPT·Gemini·Copilot·Grok 사이 작업 핸드오프 저장소. '싱크 가져와'는 sync_pull, '싱크 넘겨'는 sync_pull 후 합쳐서 sync_push(source는 부르는 AI 자신).",
+        serverInfo: { name: "ai-sync", version: VERSION },
+        instructions: "Claude·ChatGPT·Gemini·Copilot·Grok 사이 작업 핸드오프 저장소. '싱크 가져와'는 sync_pull, '싱크 넘겨'는 sync_pull 후 합쳐서 sync_push(source는 부르는 AI 자신). 가져온 글 끝의 '## ai-sync 설정'(분담 규칙·담당)을 따른다.",
       });
     }
     case "ping":
@@ -952,7 +1727,7 @@ function authLevel(req, env) {
 async function handle(req, env) {
   const url = new URL(req.url);
   const p = url.pathname;
-  if (p === "/health") return jsonRes({ ok: true, version: "1.5.0" });
+  if (p === "/health") return jsonRes({ ok: true, version: VERSION });
   if (p === "/" && req.method === "GET") {
     return new Response(PAGE_HTML, {
       headers: { "content-type": "text/html; charset=utf-8", "x-frame-options": "DENY", "referrer-policy": "no-referrer" },
@@ -990,19 +1765,49 @@ async function handle(req, env) {
   if (!isRead && level !== "write") throw new SyncError(403, "읽기 전용 키입니다");
   const gh = store(env);
 
+  // 가져가는 글 끝에 웹에서 정한 설정을 붙인다(raw=1이면 붙이지 않음). 설정을 바꾸면 다음 가져오기부터 모든 AI에 적용된다.
+  const bare = url.searchParams.get("raw") === "1";
   if (isRead && p === "/latest") {
-    const item = await gh.read(handoffPath(url.searchParams.get("project")));
-    if (url.searchParams.get("format") === "md") return item ? textRes(item.content) : textRes("NONE\n", 404);
-    return jsonRes(item ? { found: true, path: item.path, content: item.content } : { found: false });
+    const [item, settings] = await Promise.all([gh.read(handoffPath(url.searchParams.get("project"))), bare ? null : gh.readSettings()]);
+    const content = item ? (bare ? item.content : withSettings(item.content, settings)) : null;
+    if (url.searchParams.get("format") === "md") return item ? textRes(content) : textRes(bare ? "NONE\n" : withSettings("NONE", settings), 404);
+    return jsonRes(item ? { found: true, path: item.path, content } : { found: false, settings: bare ? undefined : renderSettings(settings) });
   }
 
   if (isRead && p === "/export") {
     const limit = Math.min(Math.max(Number(url.searchParams.get("limit")) || 10, 1), 50);
-    return textRes((await exportLatest(gh, limit)) || "NONE\n");
+    const [docs, settings] = await Promise.all([exportLatest(gh, limit), bare ? null : gh.readSettings()]);
+    return textRes(bare ? docs || "NONE\n" : withSettings(docs || "NONE", settings));
   }
 
-  if (req.method === "POST" && p === "/handoff") {
+  if (isRead && p === "/settings") {
+    const settings = await gh.readSettings();
+    return jsonRes({ settings, defaults: DEFAULT_SETTINGS, checkpoints: CHECKPOINTS, sources: SOURCES, preview: renderSettings(settings) });
+  }
+  if (req.method === "PUT" && p === "/settings") {
     const body = await req.json();
+    const r = await gh.saveSettings(body?.settings ?? body);
+    return jsonRes({ ...r, preview: renderSettings(r.settings) });
+  }
+
+  // 분담 보기: AI별 남은 일·끝난 일
+  if (isRead && p === "/tasks") {
+    const item = await gh.read(handoffPath(url.searchParams.get("project")));
+    const board = taskBoard(item ? parseBlock(item.content) : {});
+    return jsonRes({ project: sanitizeProject(url.searchParams.get("project")), updated: item ? parseUpdated(item.content) : null, ...board });
+  }
+  // 분담 고치기(웹): {project, op: add|set|remove, key, owner, text, status}
+  if (req.method === "POST" && p === "/task") {
+    const body = await req.json();
+    const r = await gh.editHandoff(body?.project, (cur) => applyTaskOp(cur, body || {}), `sync: web task ${body?.op} (${sanitizeProject(body?.project)})`);
+    return jsonRes({ ok: true, updated: r.updated, ...taskBoard(parseBlock(r.content)) });
+  }
+
+  // 지침 만들기(웹): 지침 원본(키 없음). 페이지가 주소·체크포인트를 채운다.
+  if (isRead && p === "/templates") return jsonRes({ templates: TEMPLATES });
+
+  if (req.method === "POST" && p === "/handoff") {
+    const body = aiSource(await req.json());
     const r = await gh.saveHandoff(body);
     return jsonRes({ ...r, page: pageUrl(url.origin, body.project) });
   }
@@ -1011,7 +1816,7 @@ async function handle(req, env) {
   if (req.method === "POST" && p === "/paste") {
     const raw = await req.text();
     if (raw.length > 120_000) throw new SyncError(413, "블록이 너무 큽니다");
-    const body = parseBlock(raw);
+    const body = aiSource(parseBlock(raw));
     if (!body.project || body.project === "default") body.project = sanitizeProject(url.searchParams.get("project"));
     if (body.base_updated == null && url.searchParams.get("force") !== "1") {
       throw new SyncError(428, "블록에 base가 없습니다. 최신본을 가져와 합친 블록이면 'base 없이 저장'을 체크하세요");

@@ -11,10 +11,32 @@
 //
 // 터미널 없이 배포할 때는 이 파일 대신 worker.bundle.js(한 파일로 묶은 것)를 대시보드에 붙여넣는다.
 
-import { ROOT, SOURCES, SyncError, normalizePath, sanitizeProject, handoffPath, parseBlock, parseUpdated, parseLogName, pageUrl, SECTIONS } from "../shared/handoff.mjs";
+import {
+  ROOT,
+  SOURCES,
+  SyncError,
+  normalizePath,
+  sanitizeProject,
+  handoffPath,
+  parseBlock,
+  parseUpdated,
+  parseLogName,
+  pageUrl,
+  SECTIONS,
+  withSettings,
+  renderSettings,
+  normalizeSettings,
+  DEFAULT_SETTINGS,
+  CHECKPOINTS,
+  taskBoard,
+  applyTaskOp,
+} from "../shared/handoff.mjs";
 import { createGithub } from "../shared/github.mjs";
 import { PAGE_HTML, MANIFEST, SW_JS } from "./page.mjs";
 import { ICONS } from "./icons.mjs";
+import { TEMPLATES } from "./templates.mjs";
+
+const VERSION = "1.6.0";
 
 const jsonRes = (obj, status = 200) =>
   new Response(JSON.stringify(obj), { status, headers: { "content-type": "application/json; charset=utf-8" } });
@@ -67,7 +89,7 @@ async function restoreVersion(gh, body) {
   const oldUpdated = parseUpdated(item.content) || info.time;
   const note = `되돌림: ${oldUpdated} 버전을 다시 최신본으로(되돌리기 전 최신: ${body.base_updated})`;
   const next = { ...old, project, base_updated: String(body.base_updated), context: [old.context, note].filter(Boolean).join("\n") };
-  return gh.saveHandoff(next, { message: `sync: restore ${oldUpdated} (${project})` });
+  return gh.saveHandoff(next, { message: `sync: restore ${oldUpdated} (${project})`, merge: false, guard: false });
 }
 
 // ---------- Claude·Grok 커넥터(MCP, Streamable HTTP의 JSON 응답 방식) ----------
@@ -76,20 +98,22 @@ const FIELD_SCHEMA = Object.fromEntries(
     k,
     k === "summary" || k === "context"
       ? { type: "string", description: t }
-      : { type: "array", items: { type: "string" }, description: t },
+      : k === "tasks"
+        ? { type: "array", items: { type: "string" }, description: "분담(AI별 할 일). 한 줄씩 '[ ] gemini: 할 일', 끝나면 '[x] gemini: 할 일 → 결과'. 남의 몫은 그대로 둔다" }
+        : { type: "array", items: { type: "string" }, description: t },
   ]),
 );
 
 const TOOLS = [
   {
     name: "sync_pull",
-    description: "프로젝트의 최신 핸드오프 본문을 가져온다. 본문의 updated 값을 기억해 두었다가 sync_push의 base_updated로 쓴다. 없으면 NONE.",
+    description: "프로젝트의 최신 핸드오프 본문을 가져온다. 본문의 updated 값을 기억해 두었다가 sync_push의 base_updated로 쓴다. 없으면 NONE. 끝의 '## ai-sync 설정'은 웹에서 정한 최신 설정이라 지침보다 우선해 따르고 핸드오프에는 옮겨 적지 않는다.",
     inputSchema: { type: "object", properties: { project: { type: "string" } } },
   },
   {
     name: "sync_push",
     description:
-      "핸드오프를 저장한다(최신본+이력, 커밋 하나). 먼저 sync_pull로 읽고 유효한 항목을 합쳐서 보낸다. base_updated는 읽은 updated, 없었으면 none. 409면 다시 가져와 합친다.",
+      "핸드오프를 저장한다(최신본+이력, 커밋 하나). 먼저 sync_pull로 읽고 유효한 항목을 합쳐서 보낸다. base_updated는 읽은 updated, 없었으면 none. 그 사이 다른 AI가 저장했으면 서버가 자동으로 합친다. 409면 다시 가져와 합친다.",
     inputSchema: {
       type: "object",
       required: ["summary", "base_updated"],
@@ -125,13 +149,13 @@ const TOOLS = [
 async function callTool(gh, name, a = {}, origin = "") {
   switch (name) {
     case "sync_pull": {
-      const item = await gh.read(handoffPath(a.project));
-      return item ? item.content : "NONE";
+      const [item, settings] = await Promise.all([gh.read(handoffPath(a.project)), gh.readSettings()]);
+      return withSettings(item ? item.content : "NONE", settings);
     }
     case "sync_push": {
-      const r = await gh.saveHandoff({ ...a, source: a.source || "claude" });
+      const r = await gh.saveHandoff(aiSource({ ...a, source: a.source || "claude" }));
       // 저장 뒤 대화창에 보여 줄 "불러오는 곳" 링크(키 없음. 페이지가 기기에 기억한 키를 쓴다).
-      return `OK updated=${r.updated} path=${r.path}\n불러오는 곳: ${pageUrl(origin, a.project)}`;
+      return `OK updated=${r.updated} path=${r.path}${saveNote(r)}\n불러오는 곳: ${pageUrl(origin, a.project)}`;
     }
     case "sync_list":
       return (await gh.listUnder(a.prefix || "")).map((i) => `${i.type === "dir" ? "d" : "f"} ${i.path}`).join("\n") || "(비어 있음)";
@@ -147,6 +171,15 @@ async function callTool(gh, name, a = {}, origin = "") {
       throw new SyncError(400, `알 수 없는 도구: ${name}`);
   }
 }
+
+// 자동 합침·되살림을 AI에게 한 줄로 알린다.
+// AI 저장의 source는 AI 다섯 중 하나(web은 웹 페이지의 분담 고치기만 쓴다).
+function aiSource(body) {
+  if (!SOURCES.includes(body?.source)) throw new SyncError(400, `source는 ${SOURCES.join(", ")} 중 하나`);
+  return body;
+}
+const saveNote = (r) =>
+  (r.merged ? " (그 사이 다른 AI 저장과 자동으로 합침)" : "") + (r.kept ? ` (다른 AI의 안 끝난 할 일 ${r.kept}개는 지우지 않고 남김)` : "");
 
 const MCP_VERSIONS = ["2025-11-25", "2025-06-18", "2025-03-26"];
 
@@ -167,8 +200,8 @@ async function handleMcp(req, env, origin) {
       return ok({
         protocolVersion: MCP_VERSIONS.includes(want) ? want : MCP_VERSIONS[0],
         capabilities: { tools: {} },
-        serverInfo: { name: "ai-sync", version: "1.5.0" },
-        instructions: "Claude·ChatGPT·Gemini·Copilot·Grok 사이 작업 핸드오프 저장소. '싱크 가져와'는 sync_pull, '싱크 넘겨'는 sync_pull 후 합쳐서 sync_push(source는 부르는 AI 자신).",
+        serverInfo: { name: "ai-sync", version: VERSION },
+        instructions: "Claude·ChatGPT·Gemini·Copilot·Grok 사이 작업 핸드오프 저장소. '싱크 가져와'는 sync_pull, '싱크 넘겨'는 sync_pull 후 합쳐서 sync_push(source는 부르는 AI 자신). 가져온 글 끝의 '## ai-sync 설정'(분담 규칙·담당)을 따른다.",
       });
     }
     case "ping":
@@ -200,7 +233,7 @@ function authLevel(req, env) {
 async function handle(req, env) {
   const url = new URL(req.url);
   const p = url.pathname;
-  if (p === "/health") return jsonRes({ ok: true, version: "1.5.0" });
+  if (p === "/health") return jsonRes({ ok: true, version: VERSION });
   if (p === "/" && req.method === "GET") {
     return new Response(PAGE_HTML, {
       headers: { "content-type": "text/html; charset=utf-8", "x-frame-options": "DENY", "referrer-policy": "no-referrer" },
@@ -238,19 +271,49 @@ async function handle(req, env) {
   if (!isRead && level !== "write") throw new SyncError(403, "읽기 전용 키입니다");
   const gh = store(env);
 
+  // 가져가는 글 끝에 웹에서 정한 설정을 붙인다(raw=1이면 붙이지 않음). 설정을 바꾸면 다음 가져오기부터 모든 AI에 적용된다.
+  const bare = url.searchParams.get("raw") === "1";
   if (isRead && p === "/latest") {
-    const item = await gh.read(handoffPath(url.searchParams.get("project")));
-    if (url.searchParams.get("format") === "md") return item ? textRes(item.content) : textRes("NONE\n", 404);
-    return jsonRes(item ? { found: true, path: item.path, content: item.content } : { found: false });
+    const [item, settings] = await Promise.all([gh.read(handoffPath(url.searchParams.get("project"))), bare ? null : gh.readSettings()]);
+    const content = item ? (bare ? item.content : withSettings(item.content, settings)) : null;
+    if (url.searchParams.get("format") === "md") return item ? textRes(content) : textRes(bare ? "NONE\n" : withSettings("NONE", settings), 404);
+    return jsonRes(item ? { found: true, path: item.path, content } : { found: false, settings: bare ? undefined : renderSettings(settings) });
   }
 
   if (isRead && p === "/export") {
     const limit = Math.min(Math.max(Number(url.searchParams.get("limit")) || 10, 1), 50);
-    return textRes((await exportLatest(gh, limit)) || "NONE\n");
+    const [docs, settings] = await Promise.all([exportLatest(gh, limit), bare ? null : gh.readSettings()]);
+    return textRes(bare ? docs || "NONE\n" : withSettings(docs || "NONE", settings));
   }
 
-  if (req.method === "POST" && p === "/handoff") {
+  if (isRead && p === "/settings") {
+    const settings = await gh.readSettings();
+    return jsonRes({ settings, defaults: DEFAULT_SETTINGS, checkpoints: CHECKPOINTS, sources: SOURCES, preview: renderSettings(settings) });
+  }
+  if (req.method === "PUT" && p === "/settings") {
     const body = await req.json();
+    const r = await gh.saveSettings(body?.settings ?? body);
+    return jsonRes({ ...r, preview: renderSettings(r.settings) });
+  }
+
+  // 분담 보기: AI별 남은 일·끝난 일
+  if (isRead && p === "/tasks") {
+    const item = await gh.read(handoffPath(url.searchParams.get("project")));
+    const board = taskBoard(item ? parseBlock(item.content) : {});
+    return jsonRes({ project: sanitizeProject(url.searchParams.get("project")), updated: item ? parseUpdated(item.content) : null, ...board });
+  }
+  // 분담 고치기(웹): {project, op: add|set|remove, key, owner, text, status}
+  if (req.method === "POST" && p === "/task") {
+    const body = await req.json();
+    const r = await gh.editHandoff(body?.project, (cur) => applyTaskOp(cur, body || {}), `sync: web task ${body?.op} (${sanitizeProject(body?.project)})`);
+    return jsonRes({ ok: true, updated: r.updated, ...taskBoard(parseBlock(r.content)) });
+  }
+
+  // 지침 만들기(웹): 지침 원본(키 없음). 페이지가 주소·체크포인트를 채운다.
+  if (isRead && p === "/templates") return jsonRes({ templates: TEMPLATES });
+
+  if (req.method === "POST" && p === "/handoff") {
+    const body = aiSource(await req.json());
     const r = await gh.saveHandoff(body);
     return jsonRes({ ...r, page: pageUrl(url.origin, body.project) });
   }
@@ -259,7 +322,7 @@ async function handle(req, env) {
   if (req.method === "POST" && p === "/paste") {
     const raw = await req.text();
     if (raw.length > 120_000) throw new SyncError(413, "블록이 너무 큽니다");
-    const body = parseBlock(raw);
+    const body = aiSource(parseBlock(raw));
     if (!body.project || body.project === "default") body.project = sanitizeProject(url.searchParams.get("project"));
     if (body.base_updated == null && url.searchParams.get("force") !== "1") {
       throw new SyncError(428, "블록에 base가 없습니다. 최신본을 가져와 합친 블록이면 'base 없이 저장'을 체크하세요");

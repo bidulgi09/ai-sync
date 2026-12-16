@@ -60,7 +60,8 @@ export async function fetchLatest({ url, key, project }, f = fetch) {
     const r = await f(`${url}/latest?format=md&project=${q(project)}`, { headers: auth(key) });
     if (r.status === 404) {
       const t = await r.clone().text().catch(() => "");
-      if (/^NONE/.test(t)) return { ok: true, none: true, project: project || "default" };
+      // 아직 없어도 웹 설정(## ai-sync 설정)은 붙어 온다. AI에게 같이 넣어 준다.
+      if (/^NONE/.test(t)) return { ok: true, none: true, project: project || "default", settings: t.replace(/^NONE\s*/, "").trim() };
     }
     if (!r.ok) return errorOf(r);
     const text = await r.text();
@@ -90,11 +91,13 @@ export async function saveBlock({ url, key, project }, text, { force = false } =
 }
 
 // 입력창에 넣을 글. AI 지침의 "싱크 가져와"와 같은 말로 시작한다.
-// settingLine: 확장 설정에서 체크포인트를 골랐을 때 "ai-sync 설정: 체크포인트=큰단계" 한 줄(지침보다 우선)
+// settingLine: 확장 설정에서 체크포인트를 골랐을 때 "ai-sync 설정: 체크포인트=큰단계" 한 줄.
+// 맨 위에 붙으니 이 기기에서는 웹 설정보다 우선한다(지침: 여러 개면 맨 위 것).
 export function insertTextFor(latest, settingLine = "") {
   const extra = settingLine ? `\n${settingLine}` : "";
   if (latest.none) {
-    return `싱크 가져와${extra}\n(프로젝트 ${latest.project}에는 아직 저장된 핸드오프가 없어요. 넘길 때 base: none)`;
+    const set = latest.settings ? `\n\n${latest.settings}` : "";
+    return `싱크 가져와${extra}\n(프로젝트 ${latest.project}에는 아직 저장된 핸드오프가 없어요. 넘길 때 base: none)${set}`;
   }
   return `싱크 가져와${extra}\n\n${latest.text.trimEnd()}`;
 }

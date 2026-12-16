@@ -1,6 +1,6 @@
 // 실행: node tests/test.mjs  (네트워크 없이 GitHub API를 메모리로 흉내 낸다)
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync, readFileSync, existsSync } from "node:fs";
+import { mkdtempSync, rmSync, readFileSync, existsSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -14,8 +14,19 @@ import {
   parseLogName,
   pageUrl,
   SOURCES,
+  parseTask,
+  formatTask,
+  taskBoard,
+  applyTaskOp,
+  mergeBodies,
+  keepOthersTasks,
+  renderSettings,
+  withSettings,
+  normalizeSettings,
+  DEFAULT_SETTINGS,
 } from "../shared/handoff.mjs";
-import { lineDiff, SHORTCUTS, PAGE_HTML, SW_JS, MANIFEST } from "../server/page.mjs";
+import { lineDiff, SHORTCUTS, PAGE_HTML, SW_JS, MANIFEST, fillTemplate, zipStore } from "../server/page.mjs";
+import { TEMPLATES } from "../server/templates.mjs";
 import workerSrc from "../server/worker.js";
 import workerBundle from "../server/worker.bundle.js";
 import { run } from "../shared/sync.mjs";
@@ -112,6 +123,69 @@ let head = "h0";
 const commits = [];
 let interfere = 0; // >0이면 다음 커밋 직전에 다른 커밋이 끼어든 것처럼 head를 움직인다
 const gqlRes = (obj) => new Response(JSON.stringify(obj), { status: 200, headers: { "content-type": "application/json" } });
+
+// ---------- 할 일 나누기(분담) ----------
+await t("분담: 할 일 줄 읽기·쓰기", () => {
+  assert.deepEqual(parseTask("[ ] 제미나이: 자료 찾기"), { owner: "gemini", status: "open", text: "자료 찾기", result: "" });
+  assert.deepEqual(parseTask("- [x] ChatGPT: 초안 → docs/a.md"), { owner: "gpt", status: "done", text: "초안", result: "docs/a.md" });
+  assert.equal(parseTask("[-] grok: 반응 보기").status, "cancel");
+  assert.equal(parseTask("담당 없는 일").owner, null);
+  assert.equal(formatTask({ owner: "copilot", status: "done", text: "PR", result: "#3" }), "[x] copilot: PR → #3");
+  const md = buildHandoff({ source: "claude", summary: "s", tasks: ["클로드: 설계", "[x] gpt: 초안 → ok"] });
+  assert.match(md, /## 분담\n- \[ \] claude: 설계\n- \[x\] gpt: 초안 → ok\n/);
+  assert.deepEqual(parseBlock(md).tasks, ["[ ] claude: 설계", "[x] gpt: 초안 → ok"]);
+  const b = taskBoard(parseBlock(md));
+  assert.equal(b.by.claude.open, 1);
+  assert.equal(b.by.gpt.done, 1);
+});
+
+await t("분담: 웹에서 추가·고치기(같은 AI 여러 칸)", () => {
+  let body = { summary: "s", tasks: [] };
+  body = applyTaskOp(body, { op: "add", owner: "claude", text: "구조 잡기" });
+  body = applyTaskOp(body, { op: "add", owner: "claude", text: "검토" });
+  body = applyTaskOp(body, { op: "add", owner: "gemini", text: "자료" });
+  assert.deepEqual(body.tasks, ["[ ] claude: 구조 잡기", "[ ] claude: 검토", "[ ] gemini: 자료"]);
+  assert.throws(() => applyTaskOp(body, { op: "add", owner: "gpt", text: "검토" }), /이미/);
+  assert.throws(() => applyTaskOp(body, { op: "add", owner: "bard", text: "x" }), /담당/);
+  body = applyTaskOp(body, { op: "set", key: "검토", text: "최종 검토", owner: "gpt" });
+  body = applyTaskOp(body, { op: "set", key: "자료", status: "done" });
+  assert.deepEqual(body.tasks, ["[ ] claude: 구조 잡기", "[ ] gpt: 최종 검토", "[x] gemini: 자료"]);
+  body = applyTaskOp(body, { op: "remove", key: "구조 잡기" });
+  assert.equal(body.tasks.length, 2);
+  assert.throws(() => applyTaskOp(body, { op: "set", key: "없는 일", status: "done" }), /찾지 못/);
+});
+
+await t("분담: 동시에 저장하면 합치고 남의 몫은 지킨다", () => {
+  const base = { summary: "시작", tasks: ["[ ] claude: A", "[ ] gemini: B"] };
+  const theirs = { summary: "시작", tasks: ["[ ] claude: A", "[x] gemini: B → 끝"] }; // 제미나이가 먼저 저장
+  const ours = { summary: "시작", tasks: ["[x] claude: A → 됨", "[ ] gemini: B"] }; // 클로드는 옛 base에서 저장
+  const m = mergeBodies(base, theirs, ours);
+  assert.deepEqual(m.tasks, ["[x] claude: A → 됨", "[x] gemini: B → 끝"]);
+  // 블록에 다른 AI의 열린 할 일이 빠졌으면 다시 넣는다
+  const kept = keepOthersTasks({ tasks: ["[ ] gpt: C", "[ ] claude: D"] }, { source: "claude", tasks: [] });
+  assert.deepEqual(kept.body.tasks, ["[ ] gpt: C"]);
+  assert.equal(kept.kept, 1);
+});
+
+await t("웹 설정: 정리·글로 만들기·떼어내기", () => {
+  const s = normalizeSettings({ checkpoint: "매단계", roles: { grok: "" }, extra: "한국어로" });
+  assert.equal(s.roles.claude, DEFAULT_SETTINGS.roles.claude);
+  assert.equal(s.roles.grok, "");
+  const txt = renderSettings(s);
+  assert.match(txt, /^## ai-sync 설정\n/);
+  assert.match(txt, /ai-sync 설정: 체크포인트=매단계/);
+  assert.match(txt, /쓰지 않음\(일을 주지 않는다\): grok/);
+  assert.match(txt, /claude, gpt, gemini, copilot 중 하나/, "안 쓰는 AI는 담당 목록에서 빠진다");
+  assert.match(txt, /한국어로/);
+  assert.throws(() => normalizeSettings({ checkpoint: "가끔" }, { strict: true }), /체크포인트/);
+  assert.throws(() => normalizeSettings({ extra: "ghp_" + "a".repeat(36) }, { strict: true }));
+  // 가져온 글을 그대로 블록으로 돌려줘도 설정은 핸드오프에 섞이지 않는다
+  const md = buildHandoff({ source: "gpt", summary: "s" });
+  const back = parseBlock(withSettings(md, s));
+  assert.equal(back.summary, "s");
+  assert.ok(!JSON.stringify(back).includes("ai-sync 설정"));
+});
+
 async function fakeGithub(url, init = {}) {
   const u = new URL(url);
   const method = init.method || "GET";
@@ -199,7 +273,10 @@ for (const [label, impl] of [["원본", workerSrc], ["묶음", workerBundle]]) {
   });
 
   await t(`Worker(${label}): 핸드오프 저장은 커밋 하나, 충돌은 409`, async () => {
-    assert.deepEqual((await call("GET", "/latest?project=p1")).data, { found: false });
+    const none = (await call("GET", "/latest?project=p1")).data;
+    assert.equal(none.found, false);
+    assert.match(none.settings, /^## ai-sync 설정\nai-sync 설정: 체크포인트=큰단계$|^## ai-sync 설정\n[\s\S]*ai-sync 설정: 체크포인트=큰단계/, "없을 때도 웹 설정은 준다");
+    assert.match((await call("GET", "/latest?project=p1&format=md")).data, /^NONE\n\n## ai-sync 설정\n/);
     const r1 = await call("POST", "/handoff", { source: "gemini", project: "p1", summary: "첫 작업", base_updated: "none" });
     assert.equal(r1.status, 200, JSON.stringify(r1.data));
     assert.equal(commits.length, 1);
@@ -240,9 +317,21 @@ for (const [label, impl] of [["원본", workerSrc], ["묶음", workerBundle]]) {
     const r2 = await call("POST", "/paste", cp2, "k", true);
     assert.equal(r2.status, 200, JSON.stringify(r2.data));
     assert.match((await call("GET", "/latest?project=p1&format=md")).data, /체크포인트 2/);
-    assert.equal((await call("POST", "/paste", cp2.replace("source: gemini", "source: gpt"), "k", true)).status, 409, "다른 AI는 여전히 막힘");
-    const viaTool = await call("POST", "/handoff", { source: "gemini", project: "p1", summary: "x", base_updated: parseUpdated(cur) });
-    assert.equal(viaTool.status, 409, "도구 저장(/handoff)은 새 updated를 받으니 예외 없음");
+    // 다른 AI가 같은 base로 저장하면 이제 409 대신 이력의 base 버전으로 3방향 합치기
+    const other = await call("POST", "/paste", good.replace("source: gemini", "source: gpt").replace("붙여넣기", "GPT 작업"), "k", true);
+    assert.equal(other.status, 200, JSON.stringify(other.data));
+    assert.equal(other.data.merged, true);
+    const mergedMd = (await call("GET", "/latest?project=p1&format=md")).data;
+    assert.match(mergedMd, /^source: gpt$/m);
+    assert.match(mergedMd, /체크포인트 2/, "앞 사람이 바꾼 것 유지");
+    assert.match(mergedMd, /GPT 작업/, "내가 바꾼 것 얹힘");
+    assert.match(commits[commits.length - 1].headline, /자동 합침/);
+    // base가 이력에 없거나(지어낸 시각) none인데 이미 있으면 여전히 409
+    assert.equal((await call("POST", "/paste", good.replace(/base: .+/, "base: 2020-01-01T00:00:00.000Z"), "k", true)).status, 409);
+    const viaTool = await call("POST", "/handoff", { source: "gemini", project: "p1", summary: "도구로", base_updated: parseUpdated(cur) });
+    assert.equal(viaTool.status, 200, JSON.stringify(viaTool.data));
+    assert.equal(viaTool.data.merged, true);
+    assert.equal((await call("POST", "/handoff", { source: "web", project: "p1", summary: "x", base_updated: "none" })).status, 400, "web은 웹 페이지 분담 전용");
   });
 
   await t(`Worker(${label}): 묶어 내보내기(/export)`, async () => {
@@ -366,16 +455,83 @@ for (const [label, impl] of [["원본", workerSrc], ["묶음", workerBundle]]) {
     assert.match(push.result.content[0].text, /^OK updated=/);
     assert.match(push.result.content[0].text, new RegExp(`\\n불러오는 곳: ${W}/\\?project=p1$`), "저장 뒤 대화창에 보여 줄 링크(키 없음)");
     const again = await (await rpc("tools/call", { name: "sync_push", arguments: { project: "p1", base_updated: u, summary: "x" } })).json();
-    assert.equal(again.result.isError, true);
-    assert.match(again.result.content[0].text, /409/);
+    assert.match(again.result.content[0].text, /^OK updated=/, "같은 base로 또 저장하면 합쳐서 저장");
+    assert.match(again.result.content[0].text, /자동으로 합침/);
+    const stale = await (await rpc("tools/call", { name: "sync_push", arguments: { project: "p1", base_updated: "none", summary: "x" } })).json();
+    assert.equal(stale.result.isError, true);
+    assert.match(stale.result.content[0].text, /409/);
+    assert.match(pull.result.content[0].text, /\n## ai-sync 설정\n[\s\S]*체크포인트=큰단계/, "가져올 때 웹 설정이 붙는다");
     // Grok도 같은 커넥터 주소를 쓰고 source만 grok으로 보낸다
     const pushTool = tools.result.tools.find((x) => x.name === "sync_push");
     assert.deepEqual(pushTool.inputSchema.properties.source.enum, SOURCES);
-    const u2 = /updated=(\S+)/.exec(push.result.content[0].text)[1];
+    const u2 = /updated=(\S+)/.exec(again.result.content[0].text)[1];
     const g = await (await rpc("tools/call", { name: "sync_push", arguments: { source: "grok", project: "p1", base_updated: u2, summary: "그록" } })).json();
     assert.match(g.result.content[0].text, /^OK updated=/, JSON.stringify(g));
     const latest = await (await rpc("tools/call", { name: "sync_pull", arguments: { project: "p1" } })).json();
     assert.match(latest.result.content[0].text, /^source: grok$/m);
+  });
+
+  await t(`Worker(${label}): 웹 설정은 웹에서만 바꾸고, 가져올 때 붙는다`, async () => {
+    const g = await call("GET", "/settings", null, "r");
+    assert.equal(g.status, 200);
+    assert.equal(g.data.settings.checkpoint, "큰단계");
+    assert.match(g.data.preview, /^## ai-sync 설정/);
+    const body = { settings: { checkpoint: "매단계", roles: { ...DEFAULT_SETTINGS.roles, grok: "" }, extra: "답은 짧게" } };
+    assert.equal((await call("PUT", "/settings", body, "r")).status, 403, "읽기 키로는 못 바꾼다");
+    assert.equal((await call("PUT", "/settings", { settings: { checkpoint: "가끔" } })).status, 400);
+    const p = await call("PUT", "/settings", body);
+    assert.equal(p.status, 200, JSON.stringify(p.data));
+    assert.match(p.data.preview, /체크포인트=매단계/);
+    assert.match(commits[commits.length - 1].headline, /settings/);
+    const md = (await call("GET", "/latest?project=p1&format=md", null, "r")).data;
+    assert.match(md, /\n## ai-sync 설정\n[\s\S]*체크포인트=매단계[\s\S]*답은 짧게/);
+    assert.equal((md.match(/## ai-sync 설정/g) || []).length, 1);
+    assert.match((await call("GET", "/export", null, "r")).data, /체크포인트=매단계/);
+    // AI 쪽 도구로는 설정 파일을 못 건드린다(지침 바꿔치기 방지)
+    assert.equal((await call("PUT", "/item", { path: "settings.json", content: "{}", overwrite: true })).status, 403);
+    const rpc = async (name, args) => (await (await fetch(W + "/mcp/m", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args } }) })).json()).result;
+    assert.equal((await rpc("sync_put", { path: "settings.json", content: "{}", overwrite: true })).isError, true);
+    assert.match((await rpc("sync_pull", { project: "p1" })).content[0].text, /체크포인트=매단계/);
+    assert.match((await rpc("sync_pull", { project: "없는곳" })).content[0].text, /^NONE\n\n## ai-sync 설정/);
+    // 블록에 설정이 딸려 와도 핸드오프에는 안 들어간다
+    const cur = parseUpdated(md);
+    const blk = `---\nsource: gpt\nproject: p1\nbase: ${cur}\n---\n## 상태\n설정 딸림\n\n${renderSettings({})}`;
+    assert.equal((await call("POST", "/paste", blk, "k", true)).status, 200);
+    assert.ok(!files.get("sync/handoff/p1.md").content.includes("ai-sync 설정"));
+    await call("PUT", "/settings", { settings: DEFAULT_SETTINGS });
+  });
+
+  await t(`Worker(${label}): 웹 분담 보드(/tasks, /task)`, async () => {
+    const empty = await call("GET", "/tasks?project=bd", null, "r");
+    assert.deepEqual(empty.data.tasks, []);
+    assert.equal((await call("POST", "/task", { project: "bd", op: "add", owner: "claude", text: "설계" }, "r")).status, 403);
+    const a = await call("POST", "/task", { project: "bd", op: "add", owner: "claude", text: "설계" });
+    assert.equal(a.status, 200, JSON.stringify(a.data));
+    await call("POST", "/task", { project: "bd", op: "add", owner: "claude", text: "검토" });
+    await call("POST", "/task", { project: "bd", op: "add", owner: "copilot", text: "코드" });
+    const done = await call("POST", "/task", { project: "bd", op: "set", key: "설계", status: "done" });
+    assert.equal(done.data.by.claude.open, 1);
+    assert.equal(done.data.by.claude.done, 1);
+    assert.equal(done.data.by.copilot.open, 1);
+    const md = (await call("GET", "/latest?project=bd&format=md")).data;
+    assert.match(md, /^source: web$/m);
+    assert.match(md, /## 분담\n- \[x\] claude: 설계\n- \[ \] claude: 검토\n- \[ \] copilot: 코드\n/);
+    // AI가 자기 몫만 적은 블록을 저장해도 남의 열린 몫은 남는다
+    const blk = `---\nsource: claude\nproject: bd\nbase: ${parseUpdated(md)}\n---\n## 상태\n검토 끝\n## 분담\n- [x] claude: 설계\n- [x] claude: 검토 → 문제 없음\n`;
+    const r = await call("POST", "/paste", blk, "k", true);
+    assert.equal(r.status, 200, JSON.stringify(r.data));
+    assert.equal(r.data.kept, 1);
+    const after = await call("GET", "/tasks?project=bd");
+    assert.deepEqual(after.data.tasks.map((x) => [x.owner, x.status]), [["claude", "done"], ["claude", "done"], ["copilot", "open"]]);
+    assert.equal((await call("POST", "/task", { project: "bd", op: "set", key: "없음", status: "done" })).status, 404);
+  });
+
+  await t(`Worker(${label}): 지침 만들기 원본(키 없음)`, async () => {
+    const r = await call("GET", "/templates", null, "r");
+    assert.equal(r.status, 200);
+    assert.deepEqual(r.data.templates.map((x) => x.id), ["chatgpt", "claude", "gemini", "copilot", "grok", "gpt-actions"]);
+    const all = JSON.stringify(r.data);
+    for (const k of ["SYNC_API_KEY=", env.GITHUB_TOKEN + "\"", "me/sync", "ai-sync.test"]) assert.ok(!all.includes(k), k);
   });
 }
 
@@ -400,7 +556,8 @@ await t("CLI api 방식", async () => {
   const push = await cli(["push", "p1", "--source", "claude", "--base", u], cfg, JSON.stringify({ summary: "클로드가 이어받음" }));
   assert.match(push.out, /^OK updated=/);
   assert.match(push.out, new RegExp(`불러오는 곳: ${W}/\\?project=p1`));
-  assert.equal((await cli(["push", "p1", "--source", "claude", "--base", u], cfg, '{"summary":"x"}')).code, 409);
+  assert.equal((await cli(["push", "p1", "--source", "claude", "--base", "none"], cfg, '{"summary":"x"}')).code, 409);
+  assert.match(p.out, /\n## ai-sync 설정\n/, "pull에 웹 설정이 붙는다");
   assert.equal((await cli(["pull", "nope"], cfg)).code, 3);
   assert.equal((await cli(["put", "files/p1/a.txt"], cfg, "v3")).code, 409);
   assert.match((await cli(["put", "files/p1/a.txt", "--overwrite"], cfg, "v3")).out, /updated/);
@@ -661,10 +818,11 @@ await t("확장: Worker와 주고받기(가져오기·저장·충돌)", async ()
   assert.equal(ext.normalizeUrl("ai-sync.me.workers.dev/x"), "https://ai-sync.me.workers.dev");
   assert.throws(() => ext.normalizeUrl("http://ai-sync.me.workers.dev"), /https/);
   const s = { url: W, key: "k", project: "extp" };
-  assert.deepEqual(await ext.checkHealth(s), { ok: true, version: "1.5.0" });
+  assert.deepEqual(await ext.checkHealth(s), { ok: true, version: "1.6.0" });
   const none = await ext.fetchLatest(s);
   assert.equal(none.none, true);
   assert.match(ext.insertTextFor(none), /base: none/);
+  assert.match(ext.insertTextFor(none), /\n## ai-sync 설정\n[\s\S]*체크포인트=큰단계/, "없어도 웹 설정은 넣는다");
   const blk = (base) => `---\nsource: gemini\nproject: default\n${base}---\n## 상태\n확장 저장\n`;
   const saved = await ext.saveBlock(s, blk("base: none\n"));
   assert.equal(saved.ok, true, JSON.stringify(saved));
@@ -673,7 +831,7 @@ await t("확장: Worker와 주고받기(가져오기·저장·충돌)", async ()
   assert.equal(l.updated, saved.updated);
   assert.match(l.text, /project: extp/, "블록이 default면 설정의 프로젝트로");
   assert.match(ext.insertTextFor(l), /^싱크 가져와\n\n---\nsource: gemini/);
-  assert.equal((await ext.saveBlock(s, blk("base: none\n").replace("source: gemini", "source: gpt"))).code, "conflict");
+  assert.equal((await ext.saveBlock(s, blk("base: none\n").replace("source: gemini", "source: gpt"))).code, "conflict", "이미 있는데 base: none이면 충돌");
   assert.equal((await ext.saveBlock(s, blk("base: none\n").replace("확장 저장", "체크포인트 2"))).ok, true, "같은 대화(같은 AI·같은 base)의 체크포인트는 저장");
   assert.equal((await ext.saveBlock(s, blk(""))).code, "nobase");
   assert.equal((await ext.saveBlock(s, blk(""), { force: true })).ok, true);
@@ -682,6 +840,45 @@ await t("확장: Worker와 주고받기(가져오기·저장·충돌)", async ()
   const cur = (await ext.fetchLatest(s)).updated;
   assert.equal((await ext.saveBlock(s, blk(`base: ${cur}\n`).replace("확장 저장", "ghp_" + "a".repeat(36)))).code, "secret");
   assert.equal((await ext.fetchLatest({ ...s, url: "https://nowhere.test" })).code, "network");
+});
+
+
+await t("지침 만들기: 주소·체크포인트 채우기, 키 없음, 길이", () => {
+  const origin = "https://ai-sync.me.workers.dev";
+  for (const tpl of TEMPLATES) {
+    const f = fillTemplate(tpl, origin + "/", "매단계");
+    if (tpl.id !== "gpt-actions") {
+      assert.ok(!f.text.includes("여기에-내-Worker-주소"), tpl.id);
+      assert.match(f.text, /^체크포인트: 매단계$/m, tpl.id);
+    }
+    assert.ok(!/Bearer [A-Za-z0-9]|SYNC_API_KEY: |ghp_/.test(f.text + f.extra), tpl.id);
+    if (tpl.kind === "paste") assert.ok(!f.text.startsWith("#"), "붙여넣기 지침은 제목 줄을 뺀다 " + tpl.id);
+    if (tpl.limit) assert.ok([...f.text].length <= tpl.limit, `${tpl.id} ${[...f.text].length}자`);
+  }
+  assert.match(fillTemplate(TEMPLATES.find((x) => x.id === "chatgpt"), origin, "").text, new RegExp(`^ai-sync 주소: ${origin}$`, "m"));
+  const ga = fillTemplate(TEMPLATES.find((x) => x.id === "gpt-actions"), origin, "끔");
+  assert.match(ga.extra, new RegExp(`servers:\n  - url: ${origin}\n`));
+  assert.equal(TEMPLATES.find((x) => x.id === "chatgpt").limit, 1500);
+});
+
+await t("지침 만들기: 스킬 zip", () => {
+  const dir = mkdtempSync(join(tmpdir(), "zip-"));
+  try {
+    const z = zipStore([{ name: "ai-sync/" }, { name: "ai-sync/SKILL.md", data: new TextEncoder().encode("한글 skill\n") }]);
+    const f = join(dir, "s.zip");
+    writeFileSync(f, z);
+    assert.match(execFileSync("unzip", ["-t", f]).toString(), /No errors/);
+    execFileSync("unzip", ["-q", f, "-d", dir]);
+    assert.equal(readFileSync(join(dir, "ai-sync/SKILL.md"), "utf8"), "한글 skill\n");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+await t("웹 페이지: 탭과 분담·설정·지침 화면", () => {
+  for (const id of ['data-tab="tasks"', 'data-tab="settings"', 'data-tab="guide"', 'id="taskList"', 'id="adds"', 'id="cps"', 'id="roles"', 'id="guideSeg"']) assert.ok(PAGE_HTML.includes(id), id);
+  assert.ok(!/<script src=|<link rel="stylesheet"|https:\/\/cdn/.test(PAGE_HTML), "외부 파일 없음");
+  assert.ok(PAGE_HTML.includes('owner: "claude", text: ""'), "처음엔 Claude 한 칸");
 });
 
 console.log(process.exitCode ? "일부 실패" : `통과 ${passed}개`);

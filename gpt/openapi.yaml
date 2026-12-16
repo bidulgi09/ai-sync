@@ -2,7 +2,7 @@ openapi: 3.1.0
 info:
   title: AI Sync API
   description: Claude, ChatGPT, Gemini, GitHub Copilot, Grok이 작업 상태를 주고받는 동기화 API
-  version: 1.1.0
+  version: 1.6.0
 servers:
   - url: https://ai-sync.YOUR-SUBDOMAIN.workers.dev
 security:
@@ -32,7 +32,8 @@ paths:
                 properties:
                   found: { type: boolean }
                   path: { type: string }
-                  content: { type: string }
+                  content: { type: string, description: "핸드오프 본문. 끝의 '## ai-sync 설정'은 웹에서 정한 최신 설정(분담 규칙·담당)이라 따르되 저장할 때 옮겨 적지 않는다" }
+                  settings: { type: string, description: "핸드오프가 없을 때(found=false)의 '## ai-sync 설정'" }
   /handoff:
     post:
       operationId: pushHandoff
@@ -51,6 +52,7 @@ paths:
                 summary: { type: string, description: 지금 어디까지 왔는지 1~3줄 }
                 decisions: { type: array, items: { type: string } }
                 next_steps: { type: array, items: { type: string } }
+                tasks: { type: array, items: { type: string }, description: "분담(AI별 할 일). '[ ] gemini: 할 일', 끝나면 '[x] gpt: 할 일 → 결과'. 남의 몫은 그대로 둔다" }
                 open_questions: { type: array, items: { type: string } }
                 files: { type: array, items: { type: string }, description: "files/ 아래 저장한 파일. '경로: 한 줄 설명'" }
                 prefs: { type: array, items: { type: string }, description: 사용자가 직접 말한 선호·규칙 }
@@ -68,6 +70,7 @@ paths:
                   commit: { type: string }
                   updated: { type: string }
                   page: { type: string, description: "불러오는 곳(웹 페이지 주소, 키 없음). 저장 뒤 사용자에게 보여 준다" }
+                  merged: { type: boolean, description: "그 사이 다른 AI가 저장해서 서버가 자동으로 합쳤으면 true" }
         "409":
           description: 그 사이 다른 AI가 새 핸드오프를 저장함. 다시 가져와 합친 뒤 재시도
   /items:

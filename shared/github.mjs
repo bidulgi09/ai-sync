@@ -16,6 +16,12 @@ import {
   parseUpdated,
   checkBase,
   assertNoSecret,
+  parseBlock,
+  parseLogName,
+  mergeBodies,
+  keepOthersTasks,
+  normalizeSettings,
+  SETTINGS_PATH,
 } from "./handoff.mjs";
 
 const MAX_FILE = 500_000;
@@ -136,19 +142,88 @@ export function createGithub({ token, repo, branch = "main", userAgent = "ai-syn
     },
     // 최신 핸드오프 + 이력 로그를 커밋 하나로 저장한다.
     // chain: 붙여넣은 블록(/paste)일 때만 true. 같은 대화의 체크포인트 이어 저장을 받아 준다(handoff.mjs checkBase).
+    // merge: base가 오래됐으면(그 사이 다른 AI가 저장) base 버전을 이력에서 찾아 자동으로 합친다. 못 찾으면 409.
+    // guard: 다른 AI의 안 끝난 할 일(분담)이 빠져 있으면 되살린다.
     // message: 커밋 제목을 바꿀 때(이전 버전 되돌리기).
-    async saveHandoff(body, { chain = false, message } = {}) {
+    async saveHandoff(body, { chain = false, message, merge = true, guard = true } = {}) {
       const project = sanitizeProject(body.project);
-      const date = new Date(); // 최신본의 updated와 이력 파일 이름의 시각을 같게(이전 버전 목록에서 "지금 최신" 표시)
-      const md = buildHandoff({ ...body, project }, date);
       const path = handoffPath(project);
-      const c = await guardedCommit(
-        path,
-        (snap) => checkBase(snap.text, body.base_updated, chain ? body.source : null),
-        { [path]: md, [logPath(project, body.source, date)]: md },
-        message || `sync: ${body.source} handoff (${project})`,
-      );
-      return { ok: true, path, commit: c.oid, updated: parseUpdated(md) };
+      for (let i = 0; i < RETRIES; i++) {
+        const snap = await snapshot(path);
+        let next = { ...body, project };
+        let merged = false;
+        try {
+          checkBase(snap.text, body.base_updated, chain ? body.source : null);
+        } catch (e) {
+          const base = e.status === 409 && merge && snap.text && body.base_updated !== "none" ? await this.findVersion(project, body.base_updated) : null;
+          if (!base) throw e;
+          next = { ...mergeBodies(parseBlock(base), parseBlock(snap.text), next), base_updated: parseUpdated(snap.text) };
+          merged = true;
+        }
+        let kept = 0;
+        if (guard && snap.text) ({ body: next, kept } = keepOthersTasks(parseBlock(snap.text), next));
+        const date = new Date(); // 최신본의 updated와 이력 파일 이름의 시각을 같게(이전 버전 목록에서 "지금 최신" 표시)
+        const md = buildHandoff(next, date);
+        try {
+          const c = await commit(
+            { [path]: md, [logPath(project, next.source, date)]: md },
+            (message || `sync: ${next.source} handoff (${project})`) + (merged ? " (자동 합침)" : ""),
+            snap.head,
+          );
+          return { ok: true, path, commit: c.oid, updated: parseUpdated(md), merged, kept };
+        } catch (e) {
+          if (!e.stale) throw e;
+        }
+      }
+      throw new SyncError(409, "저장소가 계속 바뀌는 중입니다. 잠시 뒤 다시 시도하세요");
+    },
+    // 이력(log)에서 updated가 그 값인 버전을 찾는다. 이력 파일 이름의 시각은 updated와 같다(옛 저장은 몇 ms 다를 수 있음).
+    async findVersion(project, updated) {
+      const want = Date.parse(updated);
+      if (!updated || Number.isNaN(want)) return null;
+      const items = (await this.list(`${ROOT}log/${sanitizeProject(project)}`))
+        .map((f) => (f.type === "file" ? parseLogName(f.path) : null))
+        .filter((x) => x && Math.abs(Date.parse(x.time) - want) < 3000)
+        .sort((a, b) => Math.abs(Date.parse(a.time) - want) - Math.abs(Date.parse(b.time) - want))
+        .slice(0, 3);
+      for (const it of items) {
+        const f = await this.read(it.path);
+        if (f && parseUpdated(f.content) === updated) return f.content;
+      }
+      return null;
+    },
+    // 웹 페이지에서 분담을 고칠 때: 지금 최신본에 바로 적용한다(base 없이, 브랜치가 움직이면 다시 시도).
+    async editHandoff(project, change, message) {
+      const p = sanitizeProject(project);
+      const path = handoffPath(p);
+      for (let i = 0; i < RETRIES; i++) {
+        const snap = await snapshot(path);
+        const cur = snap.text ? parseBlock(snap.text) : { summary: "웹 페이지에서 분담 시작" };
+        const next = { ...change(cur), source: "web", project: p, base_updated: snap.text ? parseUpdated(snap.text) : undefined };
+        const date = new Date();
+        const md = buildHandoff(next, date);
+        try {
+          const c = await commit({ [path]: md, [logPath(p, "web", date)]: md }, message || `sync: web edit (${p})`, snap.head);
+          return { ok: true, path, commit: c.oid, updated: parseUpdated(md), content: md };
+        } catch (e) {
+          if (!e.stale) throw e;
+        }
+      }
+      throw new SyncError(409, "저장소가 계속 바뀌는 중입니다. 잠시 뒤 다시 시도하세요");
+    },
+    async readSettings() {
+      const f = await this.read(SETTINGS_PATH).catch(() => null);
+      if (!f) return normalizeSettings(null);
+      try {
+        return normalizeSettings(JSON.parse(f.content));
+      } catch {
+        return normalizeSettings(null);
+      }
+    },
+    async saveSettings(raw) {
+      const s = normalizeSettings(raw, { strict: true });
+      const c = await guardedCommit(SETTINGS_PATH, () => {}, { [SETTINGS_PATH]: JSON.stringify(s, null, 2) + "\n" }, "sync: settings (web)");
+      return { ok: true, commit: c.oid, settings: s };
     },
     // 파일 저장. 이미 있으면 overwrite가 true일 때만.
     async putFile(rawPath, content, { overwrite = false, message } = {}) {
@@ -158,6 +233,7 @@ export function createGithub({ token, repo, branch = "main", userAgent = "ai-syn
       if (path.startsWith(ROOT + "handoff/") || path.startsWith(ROOT + "log/")) {
         throw new SyncError(400, "handoff/와 log/는 핸드오프 저장으로만 씁니다");
       }
+      if (path === SETTINGS_PATH) throw new SyncError(403, "설정은 웹 페이지에서만 바꿉니다");
       assertNoSecret(content);
       let created = true;
       const c = await guardedCommit(

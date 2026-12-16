@@ -26,11 +26,16 @@ import {
   parseUpdated,
   checkBase,
   assertNoSecret,
+  parseBlock,
+  keepOthersTasks,
+  normalizeSettings,
+  withSettings,
+  SETTINGS_PATH,
 } from "./handoff.mjs";
 import { createGithub } from "./github.mjs";
 
 const HELP = `사용법: node sync.mjs <명령> [옵션]
-  pull [project]                       최신 핸드오프 본문 출력 (없으면 NONE, 종료코드 3)
+  pull [project]                       최신 핸드오프 본문 + 끝에 웹 설정(## ai-sync 설정) 출력 (없으면 NONE으로 시작, 종료코드 3)
   push [project] --source S [--base T|none] [--dry-run] [--json FILE]
                                        핸드오프 저장. JSON은 FILE 또는 표준입력.
                                        S: claude|gpt|gemini|copilot|grok, T: pull로 읽은 updated 값
@@ -39,7 +44,7 @@ const HELP = `사용법: node sync.mjs <명령> [옵션]
   put <path> [--from FILE] [--overwrite] [--message M]
                                        파일 저장(기본은 새 파일만). 내용은 FILE 또는 표준입력
   whoami                               쓰는 연결 방식 확인
-JSON 필드: summary(필수), decisions[], next_steps[], open_questions[], files[], prefs[], refs[], context`;
+JSON 필드: summary(필수), decisions[], next_steps[], tasks[](분담 "[ ] gemini: 할 일"), open_questions[], files[], prefs[], refs[], context`;
 
 // ---------- 인자/설정 ----------
 function parseArgs(argv) {
@@ -102,9 +107,10 @@ function apiStore(cfg) {
   }
   return {
     name: "api",
-    async latest(project) {
+    // 서버가 설정(## ai-sync 설정)을 붙여 준다. 없으면 "NONE ..."(404).
+    async pull(project) {
       const r = await call("GET", `/latest?format=md&project=${encodeURIComponent(project)}`);
-      return r.status === 404 ? null : r.data;
+      return typeof r.data === "string" ? r.data : "NONE\n";
     },
     async handoff(body) {
       return (await call("POST", "/handoff", body)).data;
@@ -136,16 +142,22 @@ function githubToken() {
 function fileStore(name, io) {
   return {
     name,
-    async latest(project) {
+    async pull(project) {
       const item = await io.read(handoffPath(project));
-      return item ? item.content : null;
+      let settings = null;
+      try {
+        const f = await io.read(SETTINGS_PATH);
+        if (f) settings = JSON.parse(f.content);
+      } catch {}
+      return withSettings(item ? item.content : "NONE", normalizeSettings(settings));
     },
     async handoff(body) {
       const project = sanitizeProject(body.project);
-      const md = buildHandoff({ ...body, project });
       const path = handoffPath(project);
       const existing = await io.read(path);
       checkBase(existing?.content, body.base_updated);
+      const next = existing ? keepOthersTasks(parseBlock(existing.content), { ...body, project }).body : { ...body, project };
+      const md = buildHandoff(next);
       const main = await io.write(path, md, `sync: ${body.source} handoff (${project})`, existing);
       await io.write(logPath(project, body.source), md, `sync: log ${body.source}`, null);
       return { ok: true, ...main, updated: parseUpdated(md) };
@@ -163,6 +175,7 @@ function fileStore(name, io) {
       if (p.startsWith(ROOT + "handoff/") || p.startsWith(ROOT + "log/")) {
         throw new SyncError(400, "handoff/와 log/는 push로만 씁니다");
       }
+      if (p === SETTINGS_PATH) throw new SyncError(403, "설정은 웹 페이지에서만 바꿉니다");
       if (content.length > 500_000) throw new SyncError(413, "내용이 너무 큽니다 (500KB 제한)");
       assertNoSecret(content);
       const existing = await io.read(p);
@@ -181,9 +194,9 @@ function githubStore(cfg) {
   const gh = createGithub({ token, repo: cfg.repo, branch: cfg.branch, userAgent: "ai-sync-cli" });
   return {
     name: "github",
-    async latest(project) {
-      const item = await gh.read(handoffPath(project));
-      return item ? item.content : null;
+    async pull(project) {
+      const [item, settings] = await Promise.all([gh.read(handoffPath(project)), gh.readSettings()]);
+      return withSettings(item ? item.content : "NONE", settings);
     },
     handoff: (body) => gh.saveHandoff(body),
     list: (prefix) => gh.listUnder(prefix),
@@ -254,13 +267,9 @@ export async function run(argv, { cfg = loadConfig(), stdin = readStdin, out = (
       out(`backend=${store.name}\n`);
       return 0;
     case "pull": {
-      const md = await store.latest(sanitizeProject(pos[1]));
-      if (!md) {
-        out("NONE\n");
-        return 3;
-      }
+      const md = await store.pull(sanitizeProject(pos[1]));
       out(md.endsWith("\n") ? md : md + "\n");
-      return 0;
+      return /^NONE/.test(md) ? 3 : 0;
     }
     case "push": {
       const raw = opt.json ? readFileSync(opt.json, "utf8") : stdin();
@@ -274,7 +283,8 @@ export async function run(argv, { cfg = loadConfig(), stdin = readStdin, out = (
       if (pos[1]) body.project = pos[1];
       if (typeof opt.base === "string") body.base_updated = opt.base;
       const r = await store.handoff(body);
-      out(`OK updated=${r.updated} path=${r.path}${r.note ? ` (${r.note})` : ""}\n${r.page ? `불러오는 곳: ${r.page}\n` : ""}`);
+      const notes = [r.note, r.merged && "그 사이 다른 AI 저장과 자동으로 합침", r.kept && `다른 AI의 안 끝난 할 일 ${r.kept}개는 남김`].filter(Boolean);
+      out(`OK updated=${r.updated} path=${r.path}${notes.map((n) => ` (${n})`).join("")}\n${r.page ? `불러오는 곳: ${r.page}\n` : ""}`);
       return 0;
     }
     case "ls": {
