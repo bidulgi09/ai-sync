@@ -55,16 +55,36 @@ Claude랑 하던 걸 ChatGPT한테 "이어서 해줘" 하면, ChatGPT가 앞 내
 
 1. [github.com](https://github.com)에 로그인해요.
 2. 오른쪽 위 **+** 를 누르고 **New repository** 를 눌러요.
+
+![GitHub + 메뉴의 New repository](docs/images/15-gh-plus-menu-new-repo.png)
+_오른쪽 위 + 를 누르면 메뉴가 열려요. New repository를 눌러요._
+
 3. 이름을 적어요. 예: `ai-sync-data`
-4. **Private** 를 골라요. ⚠️ **Public 아니고 Private!** 공개면 아무나 내 공책을 읽어요.
-5. **Add a README file** 에 체크해요.
-6. **Create repository** 를 눌러요.
+4. **Choose visibility** 를 **Private** 로 바꿔요. ⚠️ **Public 아니고 Private!** 공개면 아무나 내 공책을 읽어요.
+5. **Add README** 를 켜요 (Off → On). 화면에 따라 **Add a README file** 체크칸으로 나올 수도 있어요.
+6. 맨 아래 **Create repository** 를 눌러요.
+
+![GitHub 새 레포 만들기 화면](docs/images/14-gh-new-repository.png)
+_새 레포 만들기 화면이에요. 이름 칸, 공개 범위(그림은 기본값 Public, 꼭 Private로 바꿔요), Add README 스위치를 바꿔요._
 
 ## 2단계. 금고 열쇠 만들기 (GitHub 토큰)
 
 1. GitHub 오른쪽 위 내 사진 → **Settings** 를 눌러요.
+
+![GitHub 프로필 메뉴의 Settings](docs/images/13-gh-avatar-menu-settings.png)
+_오른쪽 위 내 사진을 누르면 메뉴가 열려요. Settings를 눌러요._
+
 2. 왼쪽 맨 아래 **Developer settings** 를 눌러요.
+
+<img src="docs/images/12-gh-settings-sidebar-developer.png" alt="GitHub 설정 왼쪽 메뉴 맨 아래 Developer settings" width="320">
+
+_왼쪽 메뉴를 끝까지 내리면 맨 아래에 있어요._
+
 3. **Personal access tokens** → **Fine-grained tokens** → **Generate new token** 을 눌러요.
+
+![GitHub Fine-grained tokens 화면](docs/images/11-gh-fine-grained-tokens.png)
+_Fine-grained tokens를 고르고 오른쪽 위 Generate new token을 눌러요. (회색 칸은 이미 만든 토큰 이름이라 가렸어요. 처음이면 목록이 비어 있어요.)_
+
 4. 이름은 아무거나 적어요. 예: `ai-sync`
 5. **Repository access** 에서 **Only select repositories** 를 고르고, 1단계에서 만든 금고 하나만 골라요.
 6. **Permissions** → **Repository permissions** → **Contents** 를 **Read and write** 로 바꿔요.
@@ -97,11 +117,17 @@ Claude랑 하던 걸 ChatGPT한테 "이어서 해줘" 하면, ChatGPT가 앞 내
 
 ![Cloudflare Workers & Pages 목록](docs/images/07-cf-workers-list.png)
 _다 만들면 Workers & Pages 목록에 ai-sync가 보여요. 빨간 네모가 누르는 곳이에요._
+
 4. **Edit code** (코드 편집)를 눌러요.
 
 ![Worker 개요 화면](docs/images/09-cf-overview.png)
 _Worker 개요 화면이에요. 오른쪽 위 Edit code를 눌러요. 위쪽 회색으로 가린 칸이 내 문지기 주소 자리예요(6단계에서 써요)._
+
 5. 이 레포의 [`server/worker.bundle.js`](server/worker.bundle.js) 를 열어요. 오른쪽 위 **복사 버튼** (네모 두 개 겹친 모양)을 눌러요.
+
+![ai-sync 레포 첫 화면](docs/images/16-gh-repo-page.png)
+_이 레포 첫 화면에서 server 폴더를 열면 worker.bundle.js가 있어요._
+
 6. Cloudflare 편집기로 돌아가서 원래 있던 코드를 **전부 지우고** (Ctrl+A → Delete) 붙여넣어요 (Ctrl+V).
 7. 오른쪽 위 **Deploy** 를 눌러요.
 
@@ -239,7 +265,6 @@ Grok은 Claude처럼 **커넥터**를 붙일 수 있어요. 먼저 커넥터(자
 | **Claude** | "싱크 넘겨" 라고 말해요. 끝! |
 | **Grok (커넥터 됨)** | "싱크 넘겨" 라고 말해요. 끝! |
 | **ChatGPT / Gemini / Copilot / Grok (커넥터 없음)** | ① "싱크 넘겨" 라고 말해요 ② AI가 `---` 로 시작하는 **블록** 을 줘요. 복사해요 ③ ai-sync 페이지 **저장** 탭에 붙여넣고 **저장** |
-
 
 ![ai-sync 페이지 저장 탭](docs/images/04-save-tab.png)
 _저장 탭이에요. 위 칸에 AI가 준 블록을 붙여넣고 저장을 눌러요._
