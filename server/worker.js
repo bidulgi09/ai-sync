@@ -36,7 +36,7 @@ import { PAGE_HTML, MANIFEST, SW_JS } from "./page.mjs";
 import { ICONS } from "./icons.mjs";
 import { TEMPLATES } from "./templates.mjs";
 
-const VERSION = "1.6.0";
+const VERSION = "1.7.0";
 
 const jsonRes = (obj, status = 200) =>
   new Response(JSON.stringify(obj), { status, headers: { "content-type": "application/json; charset=utf-8" } });
@@ -98,7 +98,9 @@ const FIELD_SCHEMA = Object.fromEntries(
     k,
     k === "summary" || k === "context"
       ? { type: "string", description: t }
-      : k === "tasks"
+      : k === "failed"
+        ? { type: "array", items: { type: "string" }, description: "안 된 것: 해 봤지만 안 된 시도. 한 줄씩 '시도 → 안 된 이유'. 다음 AI가 같은 시도를 되풀이하지 않게 남긴다(아직 유효한 것은 지우지 않는다)" }
+        : k === "tasks"
         ? { type: "array", items: { type: "string" }, description: "분담(AI별 할 일). 한 줄씩 '[ ] gemini: 할 일', 끝나면 '[x] gemini: 할 일 → 결과'. 남의 몫은 그대로 둔다" }
         : { type: "array", items: { type: "string" }, description: t },
   ]),
@@ -338,6 +340,22 @@ async function handle(req, env) {
   if (req.method === "POST" && p === "/restore") {
     const r = await restoreVersion(gh, await req.json());
     return jsonRes({ ...r, page: pageUrl(url.origin, r.path.slice(`${ROOT}handoff/`.length, -3)) });
+  }
+
+  // 파일 올리기(웹 페이지 저장 탭, 확장의 코드 블록 저장): files/<project>/<name> + 핸드오프 `파일` 목록 한 줄(커밋 하나).
+  // {project, name, content, note, from, overwrite, link}. 이미 있으면 409(사용자가 확인하고 overwrite).
+  if (req.method === "POST" && p === "/file") {
+    const body = await req.json();
+    const r = await gh.saveFile({
+      project: body?.project,
+      name: body?.name,
+      content: body?.content,
+      note: body?.note,
+      by: SOURCES.includes(body?.from) ? body.from : "web",
+      overwrite: body?.overwrite === true,
+      link: body?.link !== false,
+    });
+    return jsonRes({ ...r, page: pageUrl(url.origin, body?.project) });
   }
 
   if (isRead && p === "/items") {

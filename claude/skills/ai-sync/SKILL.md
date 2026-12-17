@@ -28,12 +28,12 @@ ai-sync 커넥터가 켜져 있어야 한다. 도구가 안 보이면 "대화의
 3. 오류 409면 다시 `sync_pull`해서 합친 뒤 한 번만 다시 보낸다.
 4. 코드·긴 문서는 `sync_put`으로 `files/<project>/<이름>`에 저장하고 files에 경로만 적는다. 이미 있으면 사용자에게 묻고 overwrite=true.
 5. 끝나면 결과의 `불러오는 곳:` 줄을 링크 그대로 보여 주고, "다른 AI에서 '싱크 가져와'라고 하면 이어집니다" 한 줄만 더 말한다.
-6. 사용자가 다른 AI(Gemini 앱 등)에서 만든 `---`로 시작하는 블록을 붙여넣고 저장하라고 하면, 섹션을 같은 필드로 그대로 옮겨(상태→summary, 결정→decisions, 다음→next_steps, 분담→tasks, 질문→open_questions, 파일→files, 선호→prefs, 출처→refs, 맥락→context) 저장한다. source는 블록의 source, base_updated는 블록의 base로 보낸다. 내용을 고치거나 보태지 않는다.
+6. 사용자가 다른 AI(Gemini 앱 등)에서 만든 `---`로 시작하는 블록을 붙여넣고 저장하라고 하면, 섹션을 같은 필드로 그대로 옮겨(상태→summary, 결정→decisions, 안 된 것→failed, 다음→next_steps, 분담→tasks, 질문→open_questions, 파일→files, 선호→prefs, 출처→refs, 맥락→context) 저장한다. source는 블록의 source, base_updated는 블록의 base로 보낸다. 내용을 고치거나 보태지 않는다.
 
 ## 작성 규칙 (토큰은 아끼고 데이터는 빠짐없이)
 - 받는 AI가 이 핸드오프 하나로 대화 없이 이어가게 한다. 인사·잡담·사과·과정 설명은 넣지 않는다.
 - 누적 상태다. 최신본에서 아직 유효한 항목은 그대로 옮기고, 끝난 일은 summary·decisions에 반영해 지운다.
 - 짧은 명사형 구절, 항목당 한 줄, 반복·수식어 금지. 이름·숫자·버전·경로·명령어·오류 메시지·URL은 원문 그대로.
-- 필드: summary(필수, 1~3줄) / decisions / next_steps(순서대로, 구체적으로) / tasks(분담: `[ ] 담당: 할 일`, 끝나면 `[x] 담당: 할 일 → 결과`) / open_questions(추측은 "추측:") / files / prefs(사용자가 직접 말한 것만) / refs(확인한 출처) / context. 빈 필드는 보내지 않는다.
+- 필드: summary(필수, 1~3줄) / decisions / failed(해 봤지만 안 된 것: "시도 → 이유" 한 줄씩. 해결 전엔 지우지 않고 같은 시도를 되풀이하지 않는다) / next_steps(순서대로, 구체적으로) / tasks(분담: `[ ] 담당: 할 일`, 끝나면 `[x] 담당: 할 일 → 결과`) / open_questions(추측은 "추측:") / files / prefs(사용자가 직접 말한 것만) / refs(확인한 출처) / context. 빈 필드는 보내지 않는다.
 - 사용자가 말하지 않았거나 확인하지 않은 내용을 사실처럼 쓰지 않는다. "완료"는 실제로 확인한 것만.
 - 비밀번호, API 키, 토큰, 주민번호·카드번호, 건강 같은 민감 정보는 넣지 않는다(서버도 대표 패턴을 거부한다).

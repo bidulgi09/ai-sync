@@ -105,6 +105,7 @@ export function assertNoSecret(text) {
 export const SECTIONS = [
   ["summary", "상태"], // 지금 어디까지 왔는지
   ["decisions", "결정"], // 확정된 결정과 그 이유
+  ["failed", "안 된 것"], // 해 봤지만 안 된 것 "시도 → 이유 한 줄". 다음 AI가 같은 시도를 되풀이하지 않게
   ["next_steps", "다음"], // 이어받는 쪽이 바로 할 일, 순서대로
   ["tasks", "분담"], // AI별 할 일. "[ ] gemini: 할 일", 끝나면 "[x] gemini: 할 일 → 결과"
   ["open_questions", "질문"], // 미정 사항, 추측(추측이라고 표시)
@@ -130,7 +131,16 @@ export function validateHandoff(body) {
   }
 }
 
+// JSON에서 discarded로 보내도 failed(안 된 것)로 받는다.
+export function aliasFields(body) {
+  if (!body || typeof body !== "object" || body.discarded == null) return body;
+  const { discarded, ...rest } = body;
+  if (rest.failed == null) rest.failed = discarded;
+  return rest;
+}
+
 export function buildHandoff(body, date = new Date()) {
+  body = aliasFields(body);
   validateHandoff(body);
   const lines = [
     "---",
@@ -186,6 +196,12 @@ export function checkBase(currentMd, baseUpdated, chainSource = null) {
 // 앱(Gemini·ChatGPT·Copilot 채팅)이 만든 핸드오프 블록을 JSON 본문으로 바꾼다.
 // 블록 머리에 base: <읽었던 updated>(없었으면 none)를 적으면 덮어쓰기 보호가 된다.
 const TITLE_TO_KEY = Object.fromEntries(SECTIONS.map(([k, t]) => [t, k]));
+// AI가 섹션 이름을 조금 다르게 써도 받는다.
+// "버린 것"(다른 도구의 DISCARDED 칸)도 같은 칸으로 받는다. 칸은 하나만 둔다.
+Object.assign(TITLE_TO_KEY, {
+  안된것: "failed", "안 된것": "failed", "안된 것": "failed", 실패: "failed", "실패한 것": "failed", "해 봤지만 안 된 것": "failed",
+  "버린 것": "failed", 버린것: "failed", "버린 방법": "failed", discarded: "failed", failed: "failed", "failed approaches": "failed",
+});
 
 export function parseBlock(raw) {
   let text = stripSettings(String(raw || "").replace(/\r\n?/g, "\n"));
@@ -206,7 +222,7 @@ export function parseBlock(raw) {
   for (const line of text.slice(end + 5).split("\n")) {
     const h = /^##\s+(.+?)\s*$/.exec(line);
     if (h) {
-      key = TITLE_TO_KEY[h[1]] || null;
+      key = TITLE_TO_KEY[h[1]] || TITLE_TO_KEY[h[1].toLowerCase()] || null;
       if (!key) extra.push(`[${h[1]}]`);
       continue;
     }
@@ -385,6 +401,45 @@ export function keepOthersTasks(current, incoming) {
   });
   if (!add.length) return { body: incoming, kept: 0 };
   return { body: { ...incoming, tasks: [...(incoming.tasks || []), ...add] }, kept: add.length };
+}
+
+// ---- 파일 저장(웹 페이지 올리기, 확장의 코드 블록 저장) ----
+// 붙여넣기만 하는 AI(ChatGPT·Gemini·Copilot·Grok)는 직접 파일을 못 쓴다. 사용자가 웹·확장으로 files/<project>/에 올리고,
+// 서버가 핸드오프의 `파일` 목록에 "files/<project>/이름: 한 줄 설명"을 넣어(같은 커밋) 다음 AI가 경로로 찾게 한다.
+export const MAX_FILE = 500_000; // 글자 수. 텍스트(코드·문서)만 받는다
+export const MAX_NOTE = 120;
+
+// 이름(하위 폴더 가능)을 files/<project>/ 아래 경로로. rel은 핸드오프에 적는 모양(sync/ 없음).
+export function filePathOf(project, name) {
+  const p = sanitizeProject(project);
+  let n = stripPath(String(name ?? "")).split("/").map((x) => x.trim()).join("/");
+  const own = `files/${p}/`;
+  if (n.startsWith(own)) n = n.slice(own.length);
+  else if (n === "files" || n.startsWith("files/")) throw new SyncError(400, `다른 프로젝트 경로입니다. 이름만 적거나 ${own}로 시작하세요`);
+  if (!n) throw new SyncError(400, "파일 이름이 필요합니다");
+  if (n.length > 120) throw new SyncError(400, "파일 이름은 120자까지");
+  const path = normalizePath(own + n);
+  return { path, rel: path.slice(ROOT.length) };
+}
+
+// 코드·문서 같은 글만 받는다(그림·zip 같은 바이너리는 AI가 경로로 읽을 수 없고 저장도 깨진다).
+export function assertTextFile(content) {
+  if (typeof content !== "string") throw new SyncError(400, "content가 필요합니다");
+  if (!content.trim()) throw new SyncError(400, "빈 파일입니다");
+  if (content.length > MAX_FILE) throw new SyncError(413, "파일이 너무 큽니다(50만 자 제한). 나눠서 올리세요");
+  if (/\u0000|\uFFFD{3,}/.test(content)) throw new SyncError(415, "글(텍스트) 파일만 올릴 수 있어요. 그림·zip 같은 파일은 안 돼요");
+}
+
+// 핸드오프 `파일` 줄에서 경로 부분(앞의 sync/, 따옴표·백틱은 무시)
+const pathOfLine = (line) => /^\s*[`"']?(?:sync\/)?([^\s:`"'：]+)/.exec(String(line || ""))?.[1] || "";
+
+// 파일 목록에 "rel: 설명"을 넣는다(같은 경로 줄은 바꾼다). 바뀐 게 없으면 같은 배열.
+export function linkFile(files = [], rel, note) {
+  const line = `${rel}: ${oneLine(note, MAX_NOTE) || "올린 파일"}`;
+  const i = files.findIndex((l) => pathOfLine(l) === rel);
+  if (i >= 0 && files[i] === line) return files;
+  if (i >= 0) return files.map((l, j) => (j === i ? line : l)).filter((l, j) => j === i || pathOfLine(l) !== rel);
+  return [...files, line];
 }
 
 // ---- 웹에서 바꾸는 설정(sync/settings.json) ----

@@ -206,6 +206,11 @@ a.ai:active{transform:scale(.98)}
 .meta{display:flex;flex-wrap:wrap;gap:6px;margin:4px 0 8px}
 .pill{font-size:12px;border-radius:999px;padding:2px 9px;background:var(--accent-2);color:var(--accent);font-weight:600}
 .pill.gray{background:var(--bg);color:var(--sub)}
+.pill.bad{background:var(--bad-2);color:var(--bad)}
+#failBox{margin:0 0 10px;font-size:13.5px}#failBox summary{cursor:pointer;color:var(--bad);font-weight:600}#failBox ul{margin:6px 0 0;padding-left:20px}#failBox li{margin:2px 0}
+input[type=file]{width:100%;padding:10px;border:1px dashed var(--line);border-radius:10px;background:var(--field);margin-bottom:10px}
+.files button{display:flex;width:100%;justify-content:space-between;gap:8px;text-align:left;background:var(--field);color:var(--text);border:1px solid var(--line);border-radius:10px;padding:9px 12px;margin:6px 0 0;cursor:pointer;font:12.5px ui-monospace,SFMono-Regular,Menlo,monospace}
+.files small{color:var(--sub)}
 .sum{display:grid;grid-template-columns:repeat(auto-fill,minmax(140px,1fr));gap:8px;margin:4px 0 14px}
 .sum div{border:1px solid var(--line);border-radius:12px;padding:8px 10px;background:var(--field);font-size:13px}
 .sum b{display:flex;align-items:center;gap:6px;font-size:14px}
@@ -269,6 +274,7 @@ pre.box{white-space:pre-wrap;word-break:break-word;font:12.5px/1.5 ui-monospace,
 <label class="check"><input id="copyOnOpen" type="checkbox" checked> 열 때 복사하기</label></section>
 <section class="card"><h2>최신 핸드오프</h2>
 <div class="meta" id="latestMeta"></div>
+<details id="failBox" hidden><summary id="failSum"></summary><ul id="failList"></ul></details>
 <div class="btns"><button class="btn" id="load">새로 불러오기</button><button class="btn ghost" id="copy">복사</button></div>
 <textarea id="latest" readonly placeholder="불러오면 여기에 나와요. 끝에 웹 설정(체크포인트·분담 규칙)이 붙어 있어요."></textarea></section>
 </div>
@@ -288,6 +294,14 @@ pre.box{white-space:pre-wrap;word-break:break-word;font:12.5px/1.5 ui-monospace,
 <textarea id="block" placeholder="---&#10;source: gemini&#10;project: default&#10;base: (가져온 핸드오프의 updated, 없었으면 none)&#10;---&#10;## 상태&#10;..."></textarea>
 <label class="check"><input id="force" type="checkbox"> base 없이 저장(최신본을 확인하고 합쳤을 때만)</label>
 <div class="btns"><button class="btn" id="save">저장</button></div></section>
+<section class="card"><h2>파일 올리기</h2><p class="lead">ChatGPT·Gemini·Copilot·Grok이 만든 코드·문서를 files/에 저장해요. 핸드오프 '파일' 목록에 경로가 들어가서 다음 AI가 찾아 쓸 수 있어요. 글(텍스트) 파일만, 한 파일 50만 자까지.</p>
+<input type="file" id="upFile" multiple>
+<label class="f"><span>또는 내용 붙여넣기(폰에서 편해요)</span><textarea id="upText" style="min-height:110px" placeholder="AI가 준 코드를 붙여넣으세요. 첫 줄이 '# file: app.py'면 이름을 알아서 채워요."></textarea></label>
+<div class="grid2"><label class="f"><span>저장 이름(파일 하나일 때)</span><input id="upName" autocomplete="off" placeholder="예: app.py 또는 src/app.py"></label>
+<label class="f"><span>한 줄 설명(선택)</span><input id="upNote" maxlength="120" autocomplete="off" placeholder="예: 로그인 화면 코드"></label></div>
+<label class="check"><input id="upLink" type="checkbox" checked> 핸드오프 '파일' 목록에 넣기</label>
+<div class="btns"><button class="btn" id="upSave">파일 저장</button><button class="btn ghost" id="upList">올린 파일 보기</button></div>
+<div class="files" id="upFiles"></div></section>
 </div>
 
 <div data-page="hist" hidden>
@@ -387,7 +401,7 @@ $("saveKey").onclick = function () {
   load(true); showTab(location.hash.slice(1) || "home");
 };
 $("project").onchange = function () {
-  setProjName(); $("latest").value = ""; $("latestMeta").textContent = ""; latestUpdated = null;
+  setProjName(); $("latest").value = ""; $("latestMeta").textContent = ""; latestUpdated = null; setFails(""); $("upFiles").textContent = "";
   $("histList").textContent = ""; $("histMore").hidden = true; $("view").hidden = true; drafts = []; loaded.tasks = false;
   if (hasKey()) { load(true); var cur = location.hash.slice(1); if (cur === "tasks") loadTasks(); }
 };
@@ -400,14 +414,33 @@ async function getLatest() {
   if (!r.ok) throw new Error(r.status === 401 ? "키가 맞지 않아요." : "오류 " + r.status + ": " + t);
   return { text: t };
 }
+// 핸드오프 본문에서 한 섹션의 목록 줄("- ...")을 꺼낸다(웹 설정 부분은 빼고).
+function sectionItems(md, title) {
+  var out = [], on = false;
+  stripSettings(md).split(NL).forEach(function (line) {
+    var h = /^##\s+(.+?)\s*$/.exec(line);
+    if (h) { on = h[1] === title; return; }
+    if (on && line.trim()) out.push(line.replace(/^\s*[-*]\s+/, "").trim());
+  });
+  return out;
+}
+function setFails(md) {
+  var items = md ? sectionItems(md, "안 된 것") : [];
+  $("failBox").hidden = !items.length; $("failList").textContent = "";
+  $("failSum").textContent = "안 된 것 " + items.length + "개 (다시 하지 않게 AI에게 넘어가요)";
+  items.forEach(function (t) { $("failList").appendChild(el("li", null, t)); });
+  if (items.length) $("latestMeta").appendChild(el("span", "pill bad", "안 된 것 " + items.length));
+}
 function setLatest(x) {
   $("latest").value = x.text || "";
   var m = $("latestMeta"); m.textContent = "";
+  setFails(x.none ? "" : x.text);
   if (x.none) { latestUpdated = "none"; m.appendChild(el("span", "pill gray", "아직 저장된 핸드오프 없음")); return; }
   latestUpdated = updOf(x.text);
   var s = srcOf(x.text);
   var p = el("span", "pill"); p.textContent = fmt(latestUpdated); m.appendChild(p);
   if (s) { var q = el("span", "pill gray"); q.appendChild(dot(s)); q.appendChild(document.createTextNode(" " + name(s) + "가 저장")); q.style.display = "inline-flex"; q.style.alignItems = "center"; m.appendChild(q); }
+  setFails(x.text);
 }
 async function load(quiet) {
   if (needKey()) return;
@@ -472,6 +505,68 @@ $("save").onclick = async function () {
     msg("저장했어요. " + fmt(d.updated) + extra + NL + "불러오는 곳: " + (d.page || pageLink()), true);
   } else msg("저장 안 됨 (" + r.status + "): " + (d.error || ""), true);
 };
+
+// ---- 파일 올리기 ----
+var MAX_UP = 500000;
+// 첫 줄 주석 "file: app.py"(또는 "파일: ...")에서 이름을 읽는다.
+function nameFromText(t) { var m = /^\s*(?:#|\/\/|--|;|<!--|\/\*|\*)?\s*(?:file|파일|filename)\s*[:：]\s*([^\s*>]+)/i.exec(String(t || "").split(NL)[0] || ""); return m ? m[1] : ""; }
+$("upFile").onchange = function () { var f = $("upFile").files; if (f.length === 1 && !$("upName").value.trim()) $("upName").value = f[0].name; };
+$("upText").addEventListener("input", function () { if (!$("upName").value.trim()) { var n = nameFromText($("upText").value); if (n) $("upName").value = n; } });
+async function readText(file) {
+  if (file.size > MAX_UP * 4) throw new Error(file.name + ": 너무 커요(50만 자까지)");
+  var buf = await file.arrayBuffer();
+  var t;
+  try { t = new TextDecoder("utf-8", { fatal: true }).decode(buf); } catch (e) { throw new Error(file.name + ": 글(텍스트) 파일이 아니에요. 그림·zip은 올릴 수 없어요"); }
+  if (t.indexOf(String.fromCharCode(0)) >= 0) throw new Error(file.name + ": 글(텍스트) 파일이 아니에요");
+  if (t.length > MAX_UP) throw new Error(file.name + ": 너무 커요(50만 자까지)");
+  return t;
+}
+async function upload(nm, content, overwrite) {
+  var r = await fetch("/file", { method: "POST", headers: hdr(true), body: JSON.stringify({ project: proj(), name: nm, content: content, note: $("upNote").value.trim(), from: "web", link: $("upLink").checked, overwrite: !!overwrite }) });
+  var d = await r.json().catch(function () { return {}; });
+  if (r.status === 409 && !overwrite && /이미 있/.test(d.error || "")) {
+    if (confirm(nm + " 파일이 이미 있어요. 덮어쓸까요?")) return upload(nm, content, true);
+    return { skipped: true };
+  }
+  if (!r.ok) throw new Error(nm + ": " + (r.status === 401 ? "키가 맞지 않아요." : d.error || "오류 " + r.status));
+  return d;
+}
+$("upSave").onclick = async function () {
+  if (needKey()) return;
+  var files = [].slice.call($("upFile").files || []), text = $("upText").value, nm = $("upName").value.trim();
+  if (!files.length && !text.trim()) { msg("파일을 고르거나 내용을 붙여넣으세요."); return; }
+  if (text.trim() && !nm) { msg("붙여넣은 내용의 저장 이름을 적어 주세요(예: app.py)."); return; }
+  var jobs = files.map(function (f) { return { name: files.length === 1 && nm && !text.trim() ? nm : f.name, file: f }; });
+  if (text.trim()) jobs.push({ name: nm, text: text });
+  var done = [], fail = [];
+  msg("저장하는 중...", true);
+  for (var i = 0; i < jobs.length; i++) {
+    try {
+      var c = jobs[i].file ? await readText(jobs[i].file) : jobs[i].text;
+      var d = await upload(jobs[i].name, c, false);
+      if (!d.skipped) done.push(d);
+    } catch (e) { fail.push(e.message); }
+  }
+  if (done.length) { $("upFile").value = ""; $("upText").value = ""; $("upName").value = ""; await load(true); listFiles(true); }
+  var linked = done.filter(function (d) { return d.linked; }).length;
+  msg((done.length ? "저장했어요: " + done.map(function (d) { return d.rel; }).join(", ") + (linked ? NL + "핸드오프 '파일' 목록에 넣었어요. AI가 다음에 가져갈 때 보여요." : NL + "아직 이 프로젝트 핸드오프가 없어 목록에는 안 넣었어요.") : "") + (fail.length ? NL + "안 됨: " + fail.join(NL) : ""), true);
+};
+async function listFiles(quiet) {
+  if (needKey()) return;
+  var box = $("upFiles"); box.textContent = "";
+  try {
+    var d = await api("/items?prefix=" + encodeURIComponent("files/" + proj()));
+    var items = (d.items || []).filter(function (i) { return i.type === "file"; });
+    if (!items.length) { if (!quiet) msg("아직 올린 파일이 없어요."); return; }
+    items.forEach(function (it) {
+      var rel = it.path.replace(/^sync\//, "");
+      var b = el("button"); b.appendChild(el("span", null, rel)); b.appendChild(el("small", null, Math.max(1, Math.round((it.size || 0) / 1024)) + "KB · 경로 복사"));
+      b.onclick = function () { copyText(rel, "경로를 복사했어요: " + rel); };
+      box.appendChild(b);
+    });
+  } catch (e) { msg(e.message); }
+}
+$("upList").onclick = function () { listFiles(false); };
 
 // ---- 할 일 나누기 ----
 async function loadTasks() {

@@ -15,7 +15,7 @@ export const TEMPLATES_FILE = "server/templates.mjs";
 
 // 웹 페이지 "지침 만들기"에 나오는 순서. paste: 붙여넣는 글(맨 위 제목·안내 줄은 빼고 보여 줌), file: 파일로 받아 올리기.
 export const TEMPLATE_SOURCES = [
-  { id: "chatgpt", name: "ChatGPT", file: "gpt/paste-instructions.md", kind: "paste", limit: 1500, how: "ChatGPT → 설정 → 맞춤 설정(또는 프로젝트 지침)에 붙여넣고 저장" },
+  { id: "chatgpt", name: "ChatGPT", file: "gpt/paste-instructions.md", kind: "paste", limit: 1400, how: "ChatGPT → 설정 → 맞춤 설정(또는 프로젝트 지침)에 붙여넣고 저장" },
   { id: "claude", name: "Claude", file: "claude/skills/ai-sync/SKILL.md", kind: "zip", download: "ai-sync-claude-skill.zip", zipPath: "ai-sync/SKILL.md", how: "zip을 받아 Claude → Customize → Skills → + → Upload a skill (커넥터는 따로 연결)" },
   { id: "gemini", name: "Gemini", file: "gemini/app-skill/ai-sync/SKILL.md", kind: "file", download: "SKILL.md", how: "SKILL.md를 받아 Gemini → 스킬 → 새 스킬에 올리고 Drive 파일 ai-sync-latest.md를 붙이기" },
   { id: "copilot", name: "Copilot", file: "copilot/web-instructions.md", kind: "paste", how: "github.com Copilot 채팅 → Personal instructions(개인 지침)에 붙여넣기" },

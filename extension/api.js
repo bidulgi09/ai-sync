@@ -90,6 +90,32 @@ export async function saveBlock({ url, key, project }, text, { force = false } =
   }
 }
 
+// 코드 블록을 files/<project>/<name>에 저장(POST /file). 서버가 핸드오프 `파일` 목록에도 경로를 넣는다.
+// 같은 이름이 있으면 code "exists"(사용자가 덮어쓰기를 눌러야 overwrite로 다시 보낸다).
+export const MAX_FILE = 500000;
+export async function saveFile({ url, key, project }, { name, content, note = "", from = "web", overwrite = false } = {}, f = fetch) {
+  if (typeof content !== "string" || !content.trim()) return { ok: false, code: "format", message: "빈 코드 블록이에요." };
+  if (content.length > MAX_FILE) return { ok: false, code: "toobig", message: "코드가 너무 길어요(50만 자까지)." };
+  try {
+    const r = await f(`${url}/file`, {
+      method: "POST",
+      headers: { ...auth(key), "content-type": "application/json" },
+      body: JSON.stringify({ project: project || "default", name, content, note, from, overwrite: overwrite === true }),
+    });
+    if (r.status === 409) {
+      const d = await r.clone().json().catch(() => ({}));
+      if (/이미 있/.test(d.error || "")) return { ok: false, code: "exists", status: 409, message: `${name} 파일이 이미 있어요.` };
+    }
+    if (r.status === 415) return { ok: false, code: "notext", status: 415, message: "글(텍스트)만 저장할 수 있어요." };
+    if (!r.ok) return errorOf(r);
+    const d = await r.json().catch(() => ({}));
+    const page = typeof d.page === "string" && /^https:\/\/[^\s]+$/.test(d.page) ? d.page : null;
+    return { ok: true, rel: d.rel || null, path: d.path || null, linked: d.linked === true, created: d.created !== false, page };
+  } catch (e) {
+    return netError(e);
+  }
+}
+
 // 입력창에 넣을 글. AI 지침의 "싱크 가져와"와 같은 말로 시작한다.
 // settingLine: 확장 설정에서 체크포인트를 골랐을 때 "ai-sync 설정: 체크포인트=큰단계" 한 줄.
 // 맨 위에 붙으니 이 기기에서는 웹 설정보다 우선한다(지침: 여러 개면 맨 위 것).

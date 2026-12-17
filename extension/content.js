@@ -79,11 +79,15 @@
       .panel.err{border-left:4px solid #d33}.panel.ok{border-left:4px solid #1a9b5a}.panel.warn{border-left:4px solid #e0a100}
       .actions{display:flex;gap:6px;margin-top:8px;flex-wrap:wrap}
       textarea{width:300px;height:120px;font:12px ui-monospace,monospace;margin-top:6px}
+      .form{display:flex;flex-direction:column;gap:4px;margin-top:6px}
+      .form input,.form select{width:300px;padding:4px 6px;border:1px solid #bbb;border-radius:6px;background:#fff;color:#222}
+      .peek{max-height:90px;overflow:auto;font:11px ui-monospace,monospace;background:rgba(127,127,127,.12);border-radius:6px;padding:4px 6px;white-space:pre}
       @media (prefers-color-scheme:dark){.panel{background:#23262f;color:#eee}}
     </style>
     <div class="wrap"><div class="panel" id="panel" hidden></div>
     <div class="bar" id="bar"><span class="meter" id="meter" title="대화 길이 어림(토큰)"></span><button id="ins" title="최신 핸드오프를 입력창에 넣기 (Alt+Shift+I)">최신본 넣기</button>
     <button id="sav" class="alt" title="AI가 만든 블록 저장 (Alt+Shift+S)">블록 저장<span class="badge" id="badge" hidden></span></button>
+    <button id="fil" class="alt" title="답변의 코드 블록을 ai-sync files/에 저장">파일 저장</button>
     <button id="hide" class="ghost" title="이 페이지에서 숨기기">×</button></div></div>`;
     (document.body || document.documentElement).appendChild(host);
     bar = root.getElementById("bar");
@@ -93,6 +97,7 @@
     meter = root.getElementById("meter");
     root.getElementById("ins").onclick = () => insertLatest();
     saveBtn.onclick = () => openSave();
+    root.getElementById("fil").onclick = () => openFileSave();
     root.getElementById("hide").onclick = () => {
       bar.hidden = true;
       hidePanel();
@@ -454,6 +459,93 @@
       "",
       [{ label: "저장", fn: () => doSave(i.text, false) }],
     );
+  }
+
+  // ---------- 코드 블록을 files/에 저장 ----------
+  // 넘기기 블록이 아닌 코드 블록만. 사용자가 이름을 보고 "저장"을 눌러야 저장하고, 보내기는 절대 누르지 않는다.
+  function codeBlocks() {
+    const pres = new Set();
+    for (const scope of S.answerScopes(site))
+      for (const sel of site.code) {
+        try {
+          scope.querySelectorAll(sel).forEach((e) => pres.add(e.closest("pre") || e));
+        } catch {}
+      }
+    const out = [];
+    for (const el of pres) {
+      if (host && host.contains(el)) continue;
+      const text = codeText(el).replace(/\n$/, "");
+      if (!text.trim() || B.inspect(text)) continue;
+      const code = el.tagName === "PRE" ? el.querySelector("code") || el : el;
+      const lang = B.langOf(code.className) || B.langOf(el.className) || (el.getAttribute("data-language") || "").toLowerCase();
+      out.push({ el, text, lang });
+    }
+    out.sort((a, b) => (a.el.compareDocumentPosition(b.el) & Node.DOCUMENT_POSITION_FOLLOWING ? -1 : 1));
+    return out;
+  }
+
+  async function openFileSave() {
+    const first = codeBlocks().map((b) => b.text);
+    await tick(900);
+    const all = codeBlocks();
+    if (!all.length) return show(`${site.name} 답변에서 코드 블록을 못 찾았어요. 코드를 복사해 ai-sync 페이지 저장 탭의 "파일 올리기"에 붙여넣어도 돼요.`, "warn");
+    const blocks = all.slice(-8); // 최근 것만
+    const last = blocks[blocks.length - 1];
+    if (!first.includes(last.text)) return show("AI가 아직 코드를 쓰는 중이에요. 다 쓰면 다시 눌러 주세요.", "warn");
+    const form = document.createElement("div");
+    form.className = "form";
+    let pick = null;
+    if (blocks.length > 1) {
+      pick = document.createElement("select");
+      blocks.forEach((b, i) => {
+        const o = document.createElement("option");
+        o.value = String(i);
+        const line = b.text.split("\n").find((x) => x.trim()) || "";
+        o.textContent = `${i + 1}. ${b.lang || "코드"} · ${b.text.split("\n").length}줄 · ${line.trim().slice(0, 30)}`;
+        pick.appendChild(o);
+      });
+      pick.value = String(blocks.length - 1);
+      form.appendChild(pick);
+    }
+    const peek = document.createElement("div");
+    peek.className = "peek";
+    const name = document.createElement("input");
+    name.placeholder = "파일 이름 (예: app.py, src/main.rs)";
+    name.maxLength = 120;
+    const note = document.createElement("input");
+    note.placeholder = "설명 한 줄 (핸드오프 파일 목록에 들어가요)";
+    note.maxLength = 120;
+    const cur = () => blocks[pick ? Number(pick.value) : blocks.length - 1];
+    const fill = () => {
+      const b = cur();
+      const i = blocks.indexOf(b);
+      name.value = B.guessFileName(b.text, b.lang, i + 1);
+      peek.textContent = b.text.split("\n").slice(0, 6).join("\n");
+    };
+    if (pick) pick.onchange = fill;
+    fill();
+    form.append(peek, name, note);
+    show(
+      `이 코드를 ai-sync에 파일로 저장할까요?\n프로젝트: ${uiPrefs.project || "default"} · files/ 아래`,
+      "",
+      [{ label: "저장", fn: () => doFileSave({ name: name.value.trim(), content: cur().text, note: note.value.trim() }, false) }],
+      form,
+    );
+  }
+
+  async function doFileSave(f, overwrite) {
+    if (!B.okName(f.name)) return show("파일 이름에 쓸 수 없는 글자가 있어요. 글자·숫자·. _ - / 만 써 주세요.", "warn");
+    show("파일 저장하는 중...");
+    const r = await send({ type: "saveFile", ...f, from: B.sourceOfSite(site.id), overwrite });
+    if (r.ok) {
+      const rel = r.rel || f.name;
+      const linked = r.linked ? "\n핸드오프 `파일` 목록에도 넣었어요." : "\n(아직 핸드오프가 없어 목록엔 안 넣었어요.)";
+      return show(`저장했어요: ${rel}${linked}`, "ok", [
+        { label: "경로를 입력창에 넣기", fn: () => putIntoChat(`${rel}: ${f.note || "올린 파일"}`, "경로를 넣었어요. 보내기는 직접 누르세요.") },
+      ]);
+    }
+    if (r.code === "exists") return show(`${f.name} 파일이 이미 있어요. 덮어쓸까요?`, "warn", [{ label: "덮어쓰기", cls: "alt", fn: () => doFileSave(f, true) }]);
+    show(r.message || "저장하지 못했어요.", "err", r.code === "settings" ? [{ label: "설정 열기", fn: () => send({ type: "openOptions" }) }] : []);
   }
 
   // 저장하면 true. quiet면 성공 안내를 부른 쪽이 한다.

@@ -2,7 +2,7 @@ openapi: 3.1.0
 info:
   title: AI Sync API
   description: Claude, ChatGPT, Gemini, GitHub Copilot, Grok이 작업 상태를 주고받는 동기화 API
-  version: 1.6.0
+  version: 1.7.0
 servers:
   - url: https://ai-sync.YOUR-SUBDOMAIN.workers.dev
 security:
@@ -51,6 +51,7 @@ paths:
                 base_updated: { type: string, description: "마지막으로 읽은 핸드오프의 updated 값. 없었으면 none. 다르면 409" }
                 summary: { type: string, description: 지금 어디까지 왔는지 1~3줄 }
                 decisions: { type: array, items: { type: string } }
+                failed: { type: array, items: { type: string }, description: "안 된 것: 해 봤지만 안 된 시도. '시도 → 이유' 한 줄씩" }
                 next_steps: { type: array, items: { type: string } }
                 tasks: { type: array, items: { type: string }, description: "분담(AI별 할 일). '[ ] gemini: 할 일', 끝나면 '[x] gpt: 할 일 → 결과'. 남의 몫은 그대로 둔다" }
                 open_questions: { type: array, items: { type: string } }

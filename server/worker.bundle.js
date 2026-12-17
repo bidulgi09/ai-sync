@@ -109,6 +109,7 @@ function assertNoSecret(text) {
 const SECTIONS = [
   ["summary", "상태"], // 지금 어디까지 왔는지
   ["decisions", "결정"], // 확정된 결정과 그 이유
+  ["failed", "안 된 것"], // 해 봤지만 안 된 것 "시도 → 이유 한 줄". 다음 AI가 같은 시도를 되풀이하지 않게
   ["next_steps", "다음"], // 이어받는 쪽이 바로 할 일, 순서대로
   ["tasks", "분담"], // AI별 할 일. "[ ] gemini: 할 일", 끝나면 "[x] gemini: 할 일 → 결과"
   ["open_questions", "질문"], // 미정 사항, 추측(추측이라고 표시)
@@ -134,7 +135,16 @@ function validateHandoff(body) {
   }
 }
 
+// JSON에서 discarded로 보내도 failed(안 된 것)로 받는다.
+function aliasFields(body) {
+  if (!body || typeof body !== "object" || body.discarded == null) return body;
+  const { discarded, ...rest } = body;
+  if (rest.failed == null) rest.failed = discarded;
+  return rest;
+}
+
 function buildHandoff(body, date = new Date()) {
+  body = aliasFields(body);
   validateHandoff(body);
   const lines = [
     "---",
@@ -190,6 +200,12 @@ function checkBase(currentMd, baseUpdated, chainSource = null) {
 // 앱(Gemini·ChatGPT·Copilot 채팅)이 만든 핸드오프 블록을 JSON 본문으로 바꾼다.
 // 블록 머리에 base: <읽었던 updated>(없었으면 none)를 적으면 덮어쓰기 보호가 된다.
 const TITLE_TO_KEY = Object.fromEntries(SECTIONS.map(([k, t]) => [t, k]));
+// AI가 섹션 이름을 조금 다르게 써도 받는다.
+// "버린 것"(다른 도구의 DISCARDED 칸)도 같은 칸으로 받는다. 칸은 하나만 둔다.
+Object.assign(TITLE_TO_KEY, {
+  안된것: "failed", "안 된것": "failed", "안된 것": "failed", 실패: "failed", "실패한 것": "failed", "해 봤지만 안 된 것": "failed",
+  "버린 것": "failed", 버린것: "failed", "버린 방법": "failed", discarded: "failed", failed: "failed", "failed approaches": "failed",
+});
 
 function parseBlock(raw) {
   let text = stripSettings(String(raw || "").replace(/\r\n?/g, "\n"));
@@ -210,7 +226,7 @@ function parseBlock(raw) {
   for (const line of text.slice(end + 5).split("\n")) {
     const h = /^##\s+(.+?)\s*$/.exec(line);
     if (h) {
-      key = TITLE_TO_KEY[h[1]] || null;
+      key = TITLE_TO_KEY[h[1]] || TITLE_TO_KEY[h[1].toLowerCase()] || null;
       if (!key) extra.push(`[${h[1]}]`);
       continue;
     }
@@ -391,6 +407,45 @@ function keepOthersTasks(current, incoming) {
   return { body: { ...incoming, tasks: [...(incoming.tasks || []), ...add] }, kept: add.length };
 }
 
+// ---- 파일 저장(웹 페이지 올리기, 확장의 코드 블록 저장) ----
+// 붙여넣기만 하는 AI(ChatGPT·Gemini·Copilot·Grok)는 직접 파일을 못 쓴다. 사용자가 웹·확장으로 files/<project>/에 올리고,
+// 서버가 핸드오프의 `파일` 목록에 "files/<project>/이름: 한 줄 설명"을 넣어(같은 커밋) 다음 AI가 경로로 찾게 한다.
+const MAX_FILE = 500_000; // 글자 수. 텍스트(코드·문서)만 받는다
+const MAX_NOTE = 120;
+
+// 이름(하위 폴더 가능)을 files/<project>/ 아래 경로로. rel은 핸드오프에 적는 모양(sync/ 없음).
+function filePathOf(project, name) {
+  const p = sanitizeProject(project);
+  let n = stripPath(String(name ?? "")).split("/").map((x) => x.trim()).join("/");
+  const own = `files/${p}/`;
+  if (n.startsWith(own)) n = n.slice(own.length);
+  else if (n === "files" || n.startsWith("files/")) throw new SyncError(400, `다른 프로젝트 경로입니다. 이름만 적거나 ${own}로 시작하세요`);
+  if (!n) throw new SyncError(400, "파일 이름이 필요합니다");
+  if (n.length > 120) throw new SyncError(400, "파일 이름은 120자까지");
+  const path = normalizePath(own + n);
+  return { path, rel: path.slice(ROOT.length) };
+}
+
+// 코드·문서 같은 글만 받는다(그림·zip 같은 바이너리는 AI가 경로로 읽을 수 없고 저장도 깨진다).
+function assertTextFile(content) {
+  if (typeof content !== "string") throw new SyncError(400, "content가 필요합니다");
+  if (!content.trim()) throw new SyncError(400, "빈 파일입니다");
+  if (content.length > MAX_FILE) throw new SyncError(413, "파일이 너무 큽니다(50만 자 제한). 나눠서 올리세요");
+  if (/\u0000|\uFFFD{3,}/.test(content)) throw new SyncError(415, "글(텍스트) 파일만 올릴 수 있어요. 그림·zip 같은 파일은 안 돼요");
+}
+
+// 핸드오프 `파일` 줄에서 경로 부분(앞의 sync/, 따옴표·백틱은 무시)
+const pathOfLine = (line) => /^\s*[`"']?(?:sync\/)?([^\s:`"'：]+)/.exec(String(line || ""))?.[1] || "";
+
+// 파일 목록에 "rel: 설명"을 넣는다(같은 경로 줄은 바꾼다). 바뀐 게 없으면 같은 배열.
+function linkFile(files = [], rel, note) {
+  const line = `${rel}: ${oneLine(note, MAX_NOTE) || "올린 파일"}`;
+  const i = files.findIndex((l) => pathOfLine(l) === rel);
+  if (i >= 0 && files[i] === line) return files;
+  if (i >= 0) return files.map((l, j) => (j === i ? line : l)).filter((l, j) => j === i || pathOfLine(l) !== rel);
+  return [...files, line];
+}
+
 // ---- 웹에서 바꾸는 설정(sync/settings.json) ----
 // AI가 가져가는 글(sync_pull, /latest, /export, 바로가기 복사, 확장) 끝에 "## ai-sync 설정"으로 붙는다.
 // 그래서 웹에서 바꾸면 다음에 가져올 때부터 모든 AI에 바로 적용된다(지침을 다시 붙여넣지 않아도 됨).
@@ -477,7 +532,11 @@ const withSettings = (md, settings) => `${String(md || "NONE").trimEnd()}\n\n${r
 
 
 
-const MAX_FILE = 500_000;
+// 새 저장의 시각. 지금 최신본과 같은 ms면 1ms 뒤로(같으면 "그 사이 저장"을 못 알아채 합치기를 건너뛴다).
+function dateAfter(currentMd) {
+  const prev = currentMd ? Date.parse(parseUpdated(currentMd)) : NaN;
+  return new Date(Number.isNaN(prev) ? Date.now() : Math.max(Date.now(), prev + 1));
+}
 const RETRIES = 3;
 
 function toB64(str) {
@@ -547,10 +606,14 @@ function createGithub({ token, repo, branch = "main", userAgent = "ai-sync", fet
     const d = await graphql(HEAD, { owner, name, ref: `refs/heads/${branch}` });
     const head = d.repository?.ref?.target?.oid;
     if (!head) throw new SyncError(502, `브랜치 ${branch}가 없습니다. 레포를 README와 함께 만들어 두세요`);
+    return { head, ...(await blobAt(head, path)) };
+  }
+  // 그 커밋(head) 기준으로 path 파일 하나를 읽는다. 없으면 exists:false.
+  async function blobAt(head, path) {
     const b = await graphql(BLOB, { owner, name, expr: `${head}:${path}` });
     const f = b.repository?.object;
     if (f && (f.isBinary || f.isTruncated)) throw new SyncError(400, "텍스트로 읽을 수 없는 파일입니다");
-    return { head, exists: !!f, text: f ? f.text ?? "" : null };
+    return { exists: !!f, text: f ? f.text ?? "" : null };
   }
 
   async function commit(files, headline, head) {
@@ -599,6 +662,7 @@ function createGithub({ token, repo, branch = "main", userAgent = "ai-sync", fet
     // guard: 다른 AI의 안 끝난 할 일(분담)이 빠져 있으면 되살린다.
     // message: 커밋 제목을 바꿀 때(이전 버전 되돌리기).
     async saveHandoff(body, { chain = false, message, merge = true, guard = true } = {}) {
+      body = aliasFields(body);
       const project = sanitizeProject(body.project);
       const path = handoffPath(project);
       for (let i = 0; i < RETRIES; i++) {
@@ -615,7 +679,7 @@ function createGithub({ token, repo, branch = "main", userAgent = "ai-sync", fet
         }
         let kept = 0;
         if (guard && snap.text) ({ body: next, kept } = keepOthersTasks(parseBlock(snap.text), next));
-        const date = new Date(); // 최신본의 updated와 이력 파일 이름의 시각을 같게(이전 버전 목록에서 "지금 최신" 표시)
+        const date = dateAfter(snap.text); // 최신본의 updated와 이력 파일 이름의 시각을 같게(이전 버전 목록에서 "지금 최신" 표시)
         const md = buildHandoff(next, date);
         try {
           const c = await commit(
@@ -653,7 +717,7 @@ function createGithub({ token, repo, branch = "main", userAgent = "ai-sync", fet
         const snap = await snapshot(path);
         const cur = snap.text ? parseBlock(snap.text) : { summary: "웹 페이지에서 분담 시작" };
         const next = { ...change(cur), source: "web", project: p, base_updated: snap.text ? parseUpdated(snap.text) : undefined };
-        const date = new Date();
+        const date = dateAfter(snap.text);
         const md = buildHandoff(next, date);
         try {
           const c = await commit({ [path]: md, [logPath(p, "web", date)]: md }, message || `sync: web edit (${p})`, snap.head);
@@ -681,7 +745,7 @@ function createGithub({ token, repo, branch = "main", userAgent = "ai-sync", fet
     // 파일 저장. 이미 있으면 overwrite가 true일 때만.
     async putFile(rawPath, content, { overwrite = false, message } = {}) {
       if (typeof content !== "string") throw new SyncError(400, "content가 필요합니다");
-      if (content.length > MAX_FILE) throw new SyncError(413, "내용이 너무 큽니다 (500KB 제한)");
+      if (content.length > MAX_FILE) throw new SyncError(413, "내용이 너무 큽니다 (50만 자 제한)");
       const path = normalizePath(rawPath);
       if (path.startsWith(ROOT + "handoff/") || path.startsWith(ROOT + "log/")) {
         throw new SyncError(400, "handoff/와 log/는 핸드오프 저장으로만 씁니다");
@@ -701,6 +765,50 @@ function createGithub({ token, repo, branch = "main", userAgent = "ai-sync", fet
         message || `sync: file ${path}`,
       );
       return { ok: true, path, commit: c.oid, created };
+    },
+    // 웹 페이지 올리기·확장의 코드 블록 저장: files/<project>/<name>에 쓰고, 그 프로젝트 핸드오프가 있으면
+    // `파일` 목록에 "files/<project>/<name>: 설명"을 넣는다(파일 + 최신본 + 이력 = 커밋 하나).
+    // 핸드오프는 source web으로 저장한다. 그 전 최신본을 base로 들고 있던 AI가 저장하면 서버가 3방향으로 합쳐서 이 줄이 남는다.
+    // by: 누가 올렸는지(web 또는 대화가 있던 AI). 설명이 없을 때 기본 설명에만 쓴다.
+    async saveFile({ project, name, content, note, by = "web", overwrite = false, link = true } = {}) {
+      assertTextFile(content);
+      const { path, rel } = filePathOf(project, name);
+      const p = sanitizeProject(project);
+      const desc = String(note ?? "").replace(/\s+/g, " ").trim().slice(0, MAX_NOTE) || (by === "web" ? "웹에서 올림" : `${AI_NAMES[by] || by} 대화에서 저장`);
+      assertNoSecret(content);
+      assertNoSecret(desc);
+      const hp = handoffPath(p);
+      for (let i = 0; i < RETRIES; i++) {
+        const snap = await snapshot(path);
+        if (snap.exists && !overwrite) {
+          throw new SyncError(409, "같은 이름의 파일이 이미 있습니다. 덮어쓸지 확인한 뒤 overwrite로 다시 보내세요");
+        }
+        const out = { [path]: content };
+        let linked = false;
+        let updated = null;
+        if (link) {
+          const h = await blobAt(snap.head, hp);
+          if (h.exists) {
+            const cur = parseBlock(h.text);
+            const files = linkFile(cur.files || [], rel, desc);
+            linked = true;
+            if (files !== cur.files) {
+              const date = dateAfter(h.text);
+              const md = buildHandoff({ ...cur, files, source: "web", project: p, base_updated: parseUpdated(h.text) }, date);
+              out[hp] = md;
+              out[logPath(p, "web", date)] = md;
+              updated = parseUpdated(md);
+            } else updated = parseUpdated(h.text);
+          }
+        }
+        try {
+          const c = await commit(out, `sync: file ${rel}${out[hp] ? " (+핸드오프 파일 목록)" : ""}`, snap.head);
+          return { ok: true, path, rel, commit: c.oid, created: !snap.exists, linked, updated, note: desc };
+        } catch (e) {
+          if (!e.stale) throw e;
+        }
+      }
+      throw new SyncError(409, "저장소가 계속 바뀌는 중입니다. 잠시 뒤 다시 시도하세요");
     },
     async listUnder(prefix) {
       const rel = stripPath(prefix || "");
@@ -727,9 +835,9 @@ const TEMPLATES = [
   "name": "ChatGPT",
   "file": "gpt/paste-instructions.md",
   "kind": "paste",
-  "limit": 1500,
+  "limit": 1400,
   "how": "ChatGPT → 설정 → 맞춤 설정(또는 프로젝트 지침)에 붙여넣고 저장",
-  "text": "# ChatGPT 붙여넣기용 지침 (개인 계정: 프로젝트 지침 또는 설정 > 맞춤 설정에 붙여넣기)\n\n\"싱크\", \"넘겨\", \"핸드오프\", \"가져와\", \"이어서 해줘\"라고 하면 아래를 따른다. project를 말하지 않았으면 default.\n\nai-sync 주소: https://여기에-내-Worker-주소\n(한 번만 내 Worker 주소로 고쳐 둔다. 키는 절대 적지 않는다. 아직 \"여기에\"로 되어 있으면 아래 \"불러오는 곳\" 줄은 쓰지 않는다.)\n\n웹 설정: 가져온 글 끝 `## ai-sync 설정`(체크포인트·분담·담당)이 이 지침보다 우선. 블록엔 옮겨 적지 않는다. `분담`의 내 몫만 하고 남의 몫은 그대로.\n\n미리 저장(체크포인트)\n체크포인트: 큰단계\n(기본값. 붙여넣은 글에 `ai-sync 설정: 체크포인트=...`가 있거나 대화에서 바꾸라고 하면 그걸 따른다.)\n- 때: 매단계=작업 하나 끝날 때마다 / 큰단계=큰 덩어리(기능·문서 한 부분·조사 한 주제) 끝날 때마다 / 한도근처=길어진 신호 때만 / 끔=넘기라고 할 때만.\n- 길어진 신호(끔 말고 늘): 답이 30번쯤 오감, 긴 코드·파일을 여러 번 주고받음, 앞 내용이 흐릿함. 남은 토큰은 정확히 모르니 넉넉히 일찍. 이때는 \"대화가 길어졌어요. 이 블록을 저장하고 새 대화에서 이어가세요\" 한 줄.\n- 방법: 답 끝에 \"체크포인트\" 한 줄과 넘기기 블록. base는 이 대화에서 처음 가져온 updated를 계속 쓴다. 블록은 누적이라 마지막 것만 저장하면 된다.\n\n가져오기: 사용자가 `---`와 `source:`로 시작하는 블록을 붙여넣으면 `updated:` 값을 기억하고, source와 `다음`만 2~3줄로 알린 뒤 `다음` 첫 항목부터 이어서 작업한다. 블록에 없는 내용은 지어내지 않는다.\n\n넘기기: 아래 블록 하나만 코드 블록으로 출력하고, 앞뒤에는 \"복사해서 ai-sync 페이지 2번 칸에 붙여넣고 저장하세요\" 한 줄과, 블록 뒤에 \"불러오는 곳: <ai-sync 주소>/?project=<프로젝트>\" 한 줄만 쓴다(저장·불러오기 모두 이 링크에서).\n```\n---\nsource: gpt\nproject: <프로젝트>\nbase: <가져온 블록의 updated, 없었으면 none>\n---\n## 상태\n## 결정\n## 다음\n## 분담\n## 질문\n## 파일\n## 선호\n## 출처\n## 맥락\n```\n- 빈 섹션은 지운다. 목록은 \"- \" 한 줄씩. `updated:` 줄은 쓰지 않는다.\n- 누적 상태: 가져온 블록에서 유효한 항목은 그대로 옮기고 끝난 일은 상태·결정에 반영한다.\n- 인사·잡담·과정 설명 금지. 짧은 명사형 구절. 이름·숫자·경로·명령어·오류 메시지·URL은 원문 그대로.\n- 코드·긴 문서는 넣지 않고 `파일`에 경로만. 확인 안 된 내용은 \"추측:\"을 붙여 `질문`에.\n- 비밀번호, API 키, 토큰, 주민번호·카드번호, 건강 같은 민감 정보는 넣지 않는다.\n- 사용자가 \"저장 안 됨 (409)\"라고 하면 새 최신본을 받아 다시 합친다.\n"
+  "text": "# ChatGPT 붙여넣기용 지침 (개인 계정: 프로젝트 지침 또는 설정 > 맞춤 설정에 붙여넣기)\n\n\"싱크\", \"넘겨\", \"핸드오프\", \"가져와\", \"이어서 해줘\"라고 하면 아래를 따른다. project를 말하지 않았으면 default.\n\nai-sync 주소: https://여기에-내-Worker-주소\n(내 Worker 주소로 고친다. 키는 절대 적지 않는다. \"여기에\" 그대로면 \"불러오는 곳\" 줄은 안 쓴다.)\n\n웹 설정: 가져온 글 끝 `## ai-sync 설정`이 이 지침보다 우선(블록엔 안 옮김). `분담`은 내 몫만 하고 남의 몫은 그대로.\n\n미리 저장(체크포인트)\n체크포인트: 큰단계\n(`ai-sync 설정: 체크포인트=...`가 오거나 대화에서 바꾸라면 그걸 따른다.)\n- 때: 매단계=작업 하나마다 / 큰단계=기능·문서 한 부분·조사 한 주제마다 / 한도근처=길어진 신호 때만 / 끔=넘기라고 할 때만.\n- 길어진 신호(끔 말고 늘): 답 30번쯤, 긴 코드 여러 번, 앞 내용이 흐릿함. 일찍. 이때 \"대화가 길어졌어요. 저장하고 새 대화에서 이어가세요\" 한 줄.\n- 방법: 답 끝에 \"체크포인트\" 한 줄과 넘기기 블록. base는 처음 가져온 updated를 계속 쓴다.\n\n가져오기: `---`·`source:`로 시작하는 블록이 오면 `updated:`를 기억하고 source와 `다음`만 2~3줄로 알린 뒤 `다음` 첫 항목부터 잇는다. 블록에 없는 건 지어내지 않는다.\n\n넘기기: 아래 블록 하나만 코드 블록으로 내고, 앞에 \"복사해서 ai-sync 페이지 저장 탭에 붙여넣으세요\", 뒤에 \"불러오는 곳: <ai-sync 주소>/?project=<프로젝트>\" 한 줄씩만.\n```\n---\nsource: gpt\nproject: <프로젝트>\nbase: <가져온 블록의 updated, 없었으면 none>\n---\n## 상태\n## 결정\n## 안 된 것\n## 다음\n## 분담\n## 질문\n## 파일\n## 선호\n## 출처\n## 맥락\n```\n- 빈 섹션은 지운다. 목록은 \"- \" 한 줄씩. `updated:` 줄은 쓰지 않는다.\n- 누적: 가져온 유효 항목은 옮기고 끝난 일은 상태·결정에 반영.\n- 인사·잡담 금지. 짧은 명사형. 이름·숫자·경로·명령어·오류·URL은 원문 그대로.\n- `안 된 것`: 실패한 시도만 \"시도 → 이유\". 해결 전엔 지우지 않고 되풀이 않는다.\n- 코드·긴 문서는 블록 밖 코드 블록(첫 줄 `file: 이름`). 저장되면 `파일`의 files/ 줄을 그대로 옮긴다. 미확인은 \"추측:\"으로 `질문`에.\n- 비밀번호·키·토큰·주민번호·카드번호·건강 정보는 넣지 않는다.\n- \"저장 안 됨 (409)\"이면 새 최신본을 받아 다시 합친다.\n"
  },
  {
   "id": "claude",
@@ -739,7 +847,7 @@ const TEMPLATES = [
   "download": "ai-sync-claude-skill.zip",
   "zipPath": "ai-sync/SKILL.md",
   "how": "zip을 받아 Claude → Customize → Skills → + → Upload a skill (커넥터는 따로 연결)",
-  "text": "---\nname: ai-sync\ndescription: ChatGPT, Gemini, GitHub Copilot, Grok과 작업을 주고받는 동기화(핸드오프). 사용자가 \"싱크\", \"핸드오프\", \"넘겨\", \"가져와\", \"이어서 해줘\"라고 하거나 다른 AI가 하던 작업을 이어받거나 넘길 때 사용한다. ai-sync 커넥터 도구(sync_pull, sync_push, sync_get, sync_put, sync_list)를 쓴다.\n---\n\n# ai-sync (Claude용)\n\nai-sync 커넥터가 켜져 있어야 한다. 도구가 안 보이면 \"대화의 + > 커넥터에서 ai-sync를 켜 주세요\" 한 줄로 알리고 멈춘다. project를 말하지 않았으면 `default`.\n\n웹 설정: 가져온 글 끝의 `## ai-sync 설정`은 사용자가 ai-sync 웹 페이지에서 정한 최신 설정(체크포인트·분담 규칙·AI별 담당·추가 지시)이다. 이 지침의 같은 항목보다 우선해 따르고, 핸드오프·블록에는 옮겨 적지 않는다. 분담(`[ ] gemini: 할 일`)에 내 몫이 있으면 그것만 하고 남의 몫은 글자 그대로 둔다.\n\n## 미리 저장 (체크포인트)\n체크포인트: 큰단계\n(기본값이다. 받은 글에 `ai-sync 설정: 체크포인트=...` 줄이 있으면 그것을, 대화에서 \"체크포인트 매단계\"처럼 말하면 그 대화에서는 그것을 따른다. 여러 개면 맨 위 것. 바꾸는 곳은 ai-sync 웹 페이지 설정.)\n- 때: 매단계=의미 있는 작업(파일 수정·결정·조사 결과) 하나 끝날 때마다 / 큰단계=큰 덩어리(기능 하나·문서 한 부분·조사 한 주제) 끝날 때마다 / 한도근처=길어진 신호가 보일 때만 / 끔=넘기라고 할 때만.\n- 길어진 신호(끔 말고는 늘 적용): 답이 30번쯤 오감, 긴 코드·파일·로그를 여러 번 주고받음, 앞 내용이 흐릿함, 화면에 대화 길이·한도 경고가 뜸. 남은 토큰은 정확히 알 수 없으니 넉넉히 일찍 저장하고 \"대화가 길어져 저장했어요. 새 대화에서 '싱크 가져와'로 이어가세요\" 한 줄을 말한다.\n- 방법: \"넘기기\"와 같이 최신본과 합쳐 `sync_push`. 사용자에게는 \"체크포인트 저장함\" 한 줄과 결과의 `불러오는 곳:` 줄만 말하고, 돌려받은 updated를 다음 base_updated로 쓴다.\n\n## 가져오기\n1. `sync_pull`(project). `NONE`으로 시작하면 \"넘어온 작업 없음\" 한 줄로 알린다(뒤에 붙은 `## ai-sync 설정`은 기억해 둔다).\n2. 본문의 `updated:` 값을 기억한다(넘길 때 base_updated).\n3. source와 `다음` 항목만 2~3줄로 알리고, `다음` 첫 항목부터 바로 이어서 작업한다. 핸드오프 전체를 다시 읽어주지 않는다.\n4. `파일`의 경로는 지금 필요한 것만 `sync_get`으로 읽는다.\n\n## 넘기기\n1. 이번 대화에서 아직 가져오지 않았으면 먼저 `sync_pull`. 없었으면 base_updated는 `none`.\n2. 최신본과 이번 작업을 아래 규칙대로 합쳐 `sync_push`. 저장할 내용을 한두 줄로 먼저 알린다.\n3. 오류 409면 다시 `sync_pull`해서 합친 뒤 한 번만 다시 보낸다.\n4. 코드·긴 문서는 `sync_put`으로 `files/<project>/<이름>`에 저장하고 files에 경로만 적는다. 이미 있으면 사용자에게 묻고 overwrite=true.\n5. 끝나면 결과의 `불러오는 곳:` 줄을 링크 그대로 보여 주고, \"다른 AI에서 '싱크 가져와'라고 하면 이어집니다\" 한 줄만 더 말한다.\n6. 사용자가 다른 AI(Gemini 앱 등)에서 만든 `---`로 시작하는 블록을 붙여넣고 저장하라고 하면, 섹션을 같은 필드로 그대로 옮겨(상태→summary, 결정→decisions, 다음→next_steps, 분담→tasks, 질문→open_questions, 파일→files, 선호→prefs, 출처→refs, 맥락→context) 저장한다. source는 블록의 source, base_updated는 블록의 base로 보낸다. 내용을 고치거나 보태지 않는다.\n\n## 작성 규칙 (토큰은 아끼고 데이터는 빠짐없이)\n- 받는 AI가 이 핸드오프 하나로 대화 없이 이어가게 한다. 인사·잡담·사과·과정 설명은 넣지 않는다.\n- 누적 상태다. 최신본에서 아직 유효한 항목은 그대로 옮기고, 끝난 일은 summary·decisions에 반영해 지운다.\n- 짧은 명사형 구절, 항목당 한 줄, 반복·수식어 금지. 이름·숫자·버전·경로·명령어·오류 메시지·URL은 원문 그대로.\n- 필드: summary(필수, 1~3줄) / decisions / next_steps(순서대로, 구체적으로) / tasks(분담: `[ ] 담당: 할 일`, 끝나면 `[x] 담당: 할 일 → 결과`) / open_questions(추측은 \"추측:\") / files / prefs(사용자가 직접 말한 것만) / refs(확인한 출처) / context. 빈 필드는 보내지 않는다.\n- 사용자가 말하지 않았거나 확인하지 않은 내용을 사실처럼 쓰지 않는다. \"완료\"는 실제로 확인한 것만.\n- 비밀번호, API 키, 토큰, 주민번호·카드번호, 건강 같은 민감 정보는 넣지 않는다(서버도 대표 패턴을 거부한다).\n"
+  "text": "---\nname: ai-sync\ndescription: ChatGPT, Gemini, GitHub Copilot, Grok과 작업을 주고받는 동기화(핸드오프). 사용자가 \"싱크\", \"핸드오프\", \"넘겨\", \"가져와\", \"이어서 해줘\"라고 하거나 다른 AI가 하던 작업을 이어받거나 넘길 때 사용한다. ai-sync 커넥터 도구(sync_pull, sync_push, sync_get, sync_put, sync_list)를 쓴다.\n---\n\n# ai-sync (Claude용)\n\nai-sync 커넥터가 켜져 있어야 한다. 도구가 안 보이면 \"대화의 + > 커넥터에서 ai-sync를 켜 주세요\" 한 줄로 알리고 멈춘다. project를 말하지 않았으면 `default`.\n\n웹 설정: 가져온 글 끝의 `## ai-sync 설정`은 사용자가 ai-sync 웹 페이지에서 정한 최신 설정(체크포인트·분담 규칙·AI별 담당·추가 지시)이다. 이 지침의 같은 항목보다 우선해 따르고, 핸드오프·블록에는 옮겨 적지 않는다. 분담(`[ ] gemini: 할 일`)에 내 몫이 있으면 그것만 하고 남의 몫은 글자 그대로 둔다.\n\n## 미리 저장 (체크포인트)\n체크포인트: 큰단계\n(기본값이다. 받은 글에 `ai-sync 설정: 체크포인트=...` 줄이 있으면 그것을, 대화에서 \"체크포인트 매단계\"처럼 말하면 그 대화에서는 그것을 따른다. 여러 개면 맨 위 것. 바꾸는 곳은 ai-sync 웹 페이지 설정.)\n- 때: 매단계=의미 있는 작업(파일 수정·결정·조사 결과) 하나 끝날 때마다 / 큰단계=큰 덩어리(기능 하나·문서 한 부분·조사 한 주제) 끝날 때마다 / 한도근처=길어진 신호가 보일 때만 / 끔=넘기라고 할 때만.\n- 길어진 신호(끔 말고는 늘 적용): 답이 30번쯤 오감, 긴 코드·파일·로그를 여러 번 주고받음, 앞 내용이 흐릿함, 화면에 대화 길이·한도 경고가 뜸. 남은 토큰은 정확히 알 수 없으니 넉넉히 일찍 저장하고 \"대화가 길어져 저장했어요. 새 대화에서 '싱크 가져와'로 이어가세요\" 한 줄을 말한다.\n- 방법: \"넘기기\"와 같이 최신본과 합쳐 `sync_push`. 사용자에게는 \"체크포인트 저장함\" 한 줄과 결과의 `불러오는 곳:` 줄만 말하고, 돌려받은 updated를 다음 base_updated로 쓴다.\n\n## 가져오기\n1. `sync_pull`(project). `NONE`으로 시작하면 \"넘어온 작업 없음\" 한 줄로 알린다(뒤에 붙은 `## ai-sync 설정`은 기억해 둔다).\n2. 본문의 `updated:` 값을 기억한다(넘길 때 base_updated).\n3. source와 `다음` 항목만 2~3줄로 알리고, `다음` 첫 항목부터 바로 이어서 작업한다. 핸드오프 전체를 다시 읽어주지 않는다.\n4. `파일`의 경로는 지금 필요한 것만 `sync_get`으로 읽는다.\n\n## 넘기기\n1. 이번 대화에서 아직 가져오지 않았으면 먼저 `sync_pull`. 없었으면 base_updated는 `none`.\n2. 최신본과 이번 작업을 아래 규칙대로 합쳐 `sync_push`. 저장할 내용을 한두 줄로 먼저 알린다.\n3. 오류 409면 다시 `sync_pull`해서 합친 뒤 한 번만 다시 보낸다.\n4. 코드·긴 문서는 `sync_put`으로 `files/<project>/<이름>`에 저장하고 files에 경로만 적는다. 이미 있으면 사용자에게 묻고 overwrite=true.\n5. 끝나면 결과의 `불러오는 곳:` 줄을 링크 그대로 보여 주고, \"다른 AI에서 '싱크 가져와'라고 하면 이어집니다\" 한 줄만 더 말한다.\n6. 사용자가 다른 AI(Gemini 앱 등)에서 만든 `---`로 시작하는 블록을 붙여넣고 저장하라고 하면, 섹션을 같은 필드로 그대로 옮겨(상태→summary, 결정→decisions, 안 된 것→failed, 다음→next_steps, 분담→tasks, 질문→open_questions, 파일→files, 선호→prefs, 출처→refs, 맥락→context) 저장한다. source는 블록의 source, base_updated는 블록의 base로 보낸다. 내용을 고치거나 보태지 않는다.\n\n## 작성 규칙 (토큰은 아끼고 데이터는 빠짐없이)\n- 받는 AI가 이 핸드오프 하나로 대화 없이 이어가게 한다. 인사·잡담·사과·과정 설명은 넣지 않는다.\n- 누적 상태다. 최신본에서 아직 유효한 항목은 그대로 옮기고, 끝난 일은 summary·decisions에 반영해 지운다.\n- 짧은 명사형 구절, 항목당 한 줄, 반복·수식어 금지. 이름·숫자·버전·경로·명령어·오류 메시지·URL은 원문 그대로.\n- 필드: summary(필수, 1~3줄) / decisions / failed(해 봤지만 안 된 것: \"시도 → 이유\" 한 줄씩. 해결 전엔 지우지 않고 같은 시도를 되풀이하지 않는다) / next_steps(순서대로, 구체적으로) / tasks(분담: `[ ] 담당: 할 일`, 끝나면 `[x] 담당: 할 일 → 결과`) / open_questions(추측은 \"추측:\") / files / prefs(사용자가 직접 말한 것만) / refs(확인한 출처) / context. 빈 필드는 보내지 않는다.\n- 사용자가 말하지 않았거나 확인하지 않은 내용을 사실처럼 쓰지 않는다. \"완료\"는 실제로 확인한 것만.\n- 비밀번호, API 키, 토큰, 주민번호·카드번호, 건강 같은 민감 정보는 넣지 않는다(서버도 대표 패턴을 거부한다).\n"
  },
  {
   "id": "gemini",
@@ -748,7 +856,7 @@ const TEMPLATES = [
   "kind": "file",
   "download": "SKILL.md",
   "how": "SKILL.md를 받아 Gemini → 스킬 → 새 스킬에 올리고 Drive 파일 ai-sync-latest.md를 붙이기",
-  "text": "---\nname: ai-sync\ndescription: Claude, ChatGPT, GitHub Copilot, Grok과 작업을 주고받는 동기화(핸드오프). 사용자가 \"싱크\", \"핸드오프\", \"넘겨\", \"가져와\", \"이어서 해줘\"라고 하거나 `---`와 `source:`로 시작하는 핸드오프 블록을 붙여넣으면 사용한다.\n---\n\n# ai-sync (Gemini 앱용)\n\nGemini 앱 스킬은 인터넷에 접속할 수 없다. 그래서 읽기는 이 스킬에 연결된 Google Drive 파일 `ai-sync-latest.md`(5분마다 자동 갱신되는 최신 핸드오프 모음)로, 저장은 사용자가 블록을 ai-sync 웹 페이지에 붙여넣는 방식으로 한다.\nproject를 말하지 않았으면 `default`.\n\nai-sync 주소: https://여기에-내-Worker-주소\n(한 번만 내 Worker 주소로 고쳐 둔다. 키는 절대 적지 않는다. 아직 \"여기에\"로 되어 있으면 아래 \"불러오는 곳\" 줄은 쓰지 않는다.)\n\n웹 설정: 가져온 글 끝의 `## ai-sync 설정`은 사용자가 ai-sync 웹 페이지에서 정한 최신 설정(체크포인트·분담 규칙·AI별 담당·추가 지시)이다. 이 지침의 같은 항목보다 우선해 따르고, 핸드오프·블록에는 옮겨 적지 않는다. 분담(`[ ] gemini: 할 일`)에 내 몫이 있으면 그것만 하고 남의 몫은 글자 그대로 둔다.\n\n## 미리 저장 (체크포인트)\n체크포인트: 큰단계\n(기본값이다. 받은 글에 `ai-sync 설정: 체크포인트=...` 줄이 있으면 그것을, 대화에서 \"체크포인트 매단계\"처럼 말하면 그 대화에서는 그것을 따른다. 여러 개면 맨 위 것. 바꾸는 곳은 ai-sync 웹 페이지 설정.)\n- 때: 매단계=의미 있는 작업(파일 수정·결정·조사 결과) 하나 끝날 때마다 / 큰단계=큰 덩어리(기능 하나·문서 한 부분·조사 한 주제) 끝날 때마다 / 한도근처=길어진 신호가 보일 때만 / 끔=넘기라고 할 때만.\n- 길어진 신호(끔 말고는 늘 적용): 답이 30번쯤 오감, 긴 코드·파일·로그를 여러 번 주고받음, 앞 내용이 흐릿함, 화면에 대화 길이·한도 경고가 뜸. 남은 토큰은 정확히 알 수 없으니 넉넉히 일찍 저장하고 \"대화가 길어져 저장했어요. 새 대화에서 '싱크 가져와'로 이어가세요\" 한 줄을 말한다.\n- 방법: 그 답 끝에 넘기기 블록을 출력하고 앞에 \"체크포인트\" 한 줄만 쓴다. base는 이 대화에서 처음 가져온 updated를 계속 쓴다(같은 대화의 이어 저장은 서버가 받아 준다). 블록은 누적 상태라 마지막 블록 하나만 저장하면 된다. 확장의 자동 저장을 켰으면 확장이 저장하고, 아니면 사용자가 필요할 때 이 블록을 붙여넣어 저장한다.\n\n## 가져오기\n1. 사용자가 블록을 붙여넣었으면 그 블록을 쓴다. 아니면 `ai-sync-latest.md`에서 `project: <project>`인 블록(`---`부터 다음 `---` 머리 전까지)을 찾는다. 파일 맨 끝의 `## ai-sync 설정`도 같이 읽는다. 파일이 없거나 해당 프로젝트가 없으면 \"Drive 파일에 이 프로젝트가 없어요. ai-sync 페이지에서 불러와 붙여넣어 주세요\" 한 줄로 알리고 멈춘다.\n2. 블록의 `updated:` 값을 기억한다(넘길 때 `base:`로 쓴다). Drive 파일은 최대 5분 늦을 수 있다고 한 줄로 알린다.\n3. source와 `다음` 항목만 2~3줄로 알리고, `다음` 첫 항목부터 바로 이어서 작업한다. 블록 전체를 다시 읽어주지 않는다.\n4. `파일`에 적힌 경로의 내용은 볼 수 없다. 필요하면 그 파일만 붙여넣어 달라고 한다.\n\n## 넘기기\n1. 이번 대화에서 가져온 블록이 없으면 먼저 위 \"가져오기\" 1번으로 최신본을 찾는다. 정말 없으면 `base: none`.\n2. 최신본과 이번 작업을 \"작성 규칙\"대로 합쳐 아래 블록 하나를 코드 블록으로 출력한다. 블록 앞뒤에는 \"복사해서 ai-sync 페이지 2번 칸에 붙여넣고 저장하세요\" 한 줄과, 블록 뒤에 \"불러오는 곳: <ai-sync 주소>/?project=<프로젝트>\" 한 줄 외에 아무것도 쓰지 않는다(저장·불러오기 모두 이 링크에서).\n```\n---\nsource: gemini\nproject: <프로젝트>\nbase: <가져온 블록의 updated, 없었으면 none>\n---\n## 상태\n## 결정\n## 다음\n## 분담\n## 질문\n## 파일\n## 선호\n## 출처\n## 맥락\n```\n비어 있는 섹션은 지운다. 목록 섹션은 \"- \" 한 줄씩, 상태·맥락은 문장. `updated:` 줄은 쓰지 않는다(서버가 붙인다).\n3. 사용자가 \"저장 안 됨 (409)\"라고 하면 그 사이 다른 AI가 저장한 것이다. 새 최신본을 받아 합친 블록을 다시 만든다.\n\n## 정확성 규칙 (할루시네이션 방지, 반드시 지킨다)\n1. 근거가 있는 것만 사실로 쓴다. 근거는 네 가지뿐이다: 사용자의 말, 핸드오프 블록·붙여넣은 파일, 이번에 열어 본 검색 결과·웹 페이지, 이번에 실행해서 본 결과. 그 밖의 내용은 \"추측:\"을 붙여 `질문`에 넣거나 쓰지 않는다.\n2. 모르면 모른다고 한다. \"확인 필요\", \"확인 못 함\"이 그럴듯한 답보다 낫다.\n3. 블록에 적혀 있지 않은 진행 상황·결정·파일 내용을 채워 넣지 않는다. 모호한 항목은 사용자에게 묻거나 `질문`에 남긴다.\n4. 다른 AI가 정한 결정을 조용히 바꾸지 않는다. 바꿔야 하면 이유를 대고 사용자에게 먼저 묻는다.\n5. \"완료\", \"통과\", \"동작함\"은 실제로 확인한 것만 쓴다.\n6. 숫자·버전·경로·명령어·함수 이름·오류 메시지·URL은 원문을 복사한다. 기억으로 다시 만들지 않는다.\n7. 코드에 쓰는 라이브러리 함수·옵션·패키지는 공식 문서를 검색해 존재를 확인한 뒤 쓴다.\n8. 블록을 출력하기 직전에 항목을 하나씩 다시 보고, 1번의 근거가 없는 항목은 빼거나 `질문`에 \"추측:\"으로 옮긴다.\n\n## 검색 적극 활용\n- 최신 정보, 라이브러리·API 사용법과 버전, 오류 메시지 원인, 날짜·수치는 기억으로 답하지 말고 Google 검색으로 확인한다. 요약만으로 판단하기 어려우면 페이지를 직접 연다.\n- 공식 문서·1차 출처를 우선하고 날짜를 본다. 출처끼리 다르면 둘 다 적고 `질문`에 남긴다.\n- 검색으로 확인한 사실은 `출처`에 URL을 남긴다. 확인되지 않으면 \"확인 못 함\"이라고 쓴다.\n- 검색어에 비밀값, 비공개 코드, 개인정보를 넣지 않는다.\n\n## 작성 규칙 (토큰은 아끼고 데이터는 빠짐없이)\n- 받는 AI가 이 블록 하나로 대화 없이 이어가게 한다. 인사·잡담·사과·과정 설명은 넣지 않는다.\n- 누적 상태다. 최신본에서 아직 유효한 항목은 그대로 옮기고, 끝난 일은 `상태`·`결정`에 반영해 지운다.\n- 짧은 명사형 구절, 항목당 한 줄, 반복·수식어 금지. 이름·숫자·경로·명령어·오류 메시지·URL은 줄이지 않는다.\n- 코드·긴 문서는 블록에 넣지 않는다. 사용자에게 따로 저장하라고 하고 `파일`에 \"경로: 한 줄 설명\"만 적는다.\n- 섹션: 상태(지금 어디까지, 1~3줄, 필수) / 결정(결정+짧은 이유) / 다음(바로 할 일, 순서대로) / 분담(`[ ] 담당: 할 일`, 끝나면 `[x] 담당: 할 일 → 결과`) / 질문(미정·추측) / 파일 / 선호(사용자가 직접 말한 선호·규칙만) / 출처(확인한 URL) / 맥락(제약·환경·수치·오류 등).\n- 비밀번호, API 키, 토큰, 주민번호·카드번호, 건강 같은 민감 정보는 넣지 않는다(서버도 대표 패턴을 거부한다).\n"
+  "text": "---\nname: ai-sync\ndescription: Claude, ChatGPT, GitHub Copilot, Grok과 작업을 주고받는 동기화(핸드오프). 사용자가 \"싱크\", \"핸드오프\", \"넘겨\", \"가져와\", \"이어서 해줘\"라고 하거나 `---`와 `source:`로 시작하는 핸드오프 블록을 붙여넣으면 사용한다.\n---\n\n# ai-sync (Gemini 앱용)\n\nGemini 앱 스킬은 인터넷에 접속할 수 없다. 그래서 읽기는 이 스킬에 연결된 Google Drive 파일 `ai-sync-latest.md`(5분마다 자동 갱신되는 최신 핸드오프 모음)로, 저장은 사용자가 블록을 ai-sync 웹 페이지에 붙여넣는 방식으로 한다.\nproject를 말하지 않았으면 `default`.\n\nai-sync 주소: https://여기에-내-Worker-주소\n(한 번만 내 Worker 주소로 고쳐 둔다. 키는 절대 적지 않는다. 아직 \"여기에\"로 되어 있으면 아래 \"불러오는 곳\" 줄은 쓰지 않는다.)\n\n웹 설정: 가져온 글 끝의 `## ai-sync 설정`은 사용자가 ai-sync 웹 페이지에서 정한 최신 설정(체크포인트·분담 규칙·AI별 담당·추가 지시)이다. 이 지침의 같은 항목보다 우선해 따르고, 핸드오프·블록에는 옮겨 적지 않는다. 분담(`[ ] gemini: 할 일`)에 내 몫이 있으면 그것만 하고 남의 몫은 글자 그대로 둔다.\n\n## 미리 저장 (체크포인트)\n체크포인트: 큰단계\n(기본값이다. 받은 글에 `ai-sync 설정: 체크포인트=...` 줄이 있으면 그것을, 대화에서 \"체크포인트 매단계\"처럼 말하면 그 대화에서는 그것을 따른다. 여러 개면 맨 위 것. 바꾸는 곳은 ai-sync 웹 페이지 설정.)\n- 때: 매단계=의미 있는 작업(파일 수정·결정·조사 결과) 하나 끝날 때마다 / 큰단계=큰 덩어리(기능 하나·문서 한 부분·조사 한 주제) 끝날 때마다 / 한도근처=길어진 신호가 보일 때만 / 끔=넘기라고 할 때만.\n- 길어진 신호(끔 말고는 늘 적용): 답이 30번쯤 오감, 긴 코드·파일·로그를 여러 번 주고받음, 앞 내용이 흐릿함, 화면에 대화 길이·한도 경고가 뜸. 남은 토큰은 정확히 알 수 없으니 넉넉히 일찍 저장하고 \"대화가 길어져 저장했어요. 새 대화에서 '싱크 가져와'로 이어가세요\" 한 줄을 말한다.\n- 방법: 그 답 끝에 넘기기 블록을 출력하고 앞에 \"체크포인트\" 한 줄만 쓴다. base는 이 대화에서 처음 가져온 updated를 계속 쓴다(같은 대화의 이어 저장은 서버가 받아 준다). 블록은 누적 상태라 마지막 블록 하나만 저장하면 된다. 확장의 자동 저장을 켰으면 확장이 저장하고, 아니면 사용자가 필요할 때 이 블록을 붙여넣어 저장한다.\n\n## 가져오기\n1. 사용자가 블록을 붙여넣었으면 그 블록을 쓴다. 아니면 `ai-sync-latest.md`에서 `project: <project>`인 블록(`---`부터 다음 `---` 머리 전까지)을 찾는다. 파일 맨 끝의 `## ai-sync 설정`도 같이 읽는다. 파일이 없거나 해당 프로젝트가 없으면 \"Drive 파일에 이 프로젝트가 없어요. ai-sync 페이지에서 불러와 붙여넣어 주세요\" 한 줄로 알리고 멈춘다.\n2. 블록의 `updated:` 값을 기억한다(넘길 때 `base:`로 쓴다). Drive 파일은 최대 5분 늦을 수 있다고 한 줄로 알린다.\n3. source와 `다음` 항목만 2~3줄로 알리고, `다음` 첫 항목부터 바로 이어서 작업한다. 블록 전체를 다시 읽어주지 않는다.\n4. `파일`에 적힌 경로의 내용은 볼 수 없다. 필요하면 그 파일만 붙여넣어 달라고 한다.\n\n## 넘기기\n1. 이번 대화에서 가져온 블록이 없으면 먼저 위 \"가져오기\" 1번으로 최신본을 찾는다. 정말 없으면 `base: none`.\n2. 최신본과 이번 작업을 \"작성 규칙\"대로 합쳐 아래 블록 하나를 코드 블록으로 출력한다. 블록 앞뒤에는 \"복사해서 ai-sync 페이지 2번 칸에 붙여넣고 저장하세요\" 한 줄과, 블록 뒤에 \"불러오는 곳: <ai-sync 주소>/?project=<프로젝트>\" 한 줄 외에 아무것도 쓰지 않는다(저장·불러오기 모두 이 링크에서).\n```\n---\nsource: gemini\nproject: <프로젝트>\nbase: <가져온 블록의 updated, 없었으면 none>\n---\n## 상태\n## 결정\n## 안 된 것\n## 다음\n## 분담\n## 질문\n## 파일\n## 선호\n## 출처\n## 맥락\n```\n비어 있는 섹션은 지운다. 목록 섹션은 \"- \" 한 줄씩, 상태·맥락은 문장. `updated:` 줄은 쓰지 않는다(서버가 붙인다).\n3. 사용자가 \"저장 안 됨 (409)\"라고 하면 그 사이 다른 AI가 저장한 것이다. 새 최신본을 받아 합친 블록을 다시 만든다.\n\n## 정확성 규칙 (할루시네이션 방지, 반드시 지킨다)\n1. 근거가 있는 것만 사실로 쓴다. 근거는 네 가지뿐이다: 사용자의 말, 핸드오프 블록·붙여넣은 파일, 이번에 열어 본 검색 결과·웹 페이지, 이번에 실행해서 본 결과. 그 밖의 내용은 \"추측:\"을 붙여 `질문`에 넣거나 쓰지 않는다.\n2. 모르면 모른다고 한다. \"확인 필요\", \"확인 못 함\"이 그럴듯한 답보다 낫다.\n3. 블록에 적혀 있지 않은 진행 상황·결정·파일 내용을 채워 넣지 않는다. 모호한 항목은 사용자에게 묻거나 `질문`에 남긴다.\n4. 다른 AI가 정한 결정을 조용히 바꾸지 않는다. 바꿔야 하면 이유를 대고 사용자에게 먼저 묻는다.\n5. \"완료\", \"통과\", \"동작함\"은 실제로 확인한 것만 쓴다.\n6. 숫자·버전·경로·명령어·함수 이름·오류 메시지·URL은 원문을 복사한다. 기억으로 다시 만들지 않는다.\n7. 코드에 쓰는 라이브러리 함수·옵션·패키지는 공식 문서를 검색해 존재를 확인한 뒤 쓴다.\n8. 블록을 출력하기 직전에 항목을 하나씩 다시 보고, 1번의 근거가 없는 항목은 빼거나 `질문`에 \"추측:\"으로 옮긴다.\n\n## 검색 적극 활용\n- 최신 정보, 라이브러리·API 사용법과 버전, 오류 메시지 원인, 날짜·수치는 기억으로 답하지 말고 Google 검색으로 확인한다. 요약만으로 판단하기 어려우면 페이지를 직접 연다.\n- 공식 문서·1차 출처를 우선하고 날짜를 본다. 출처끼리 다르면 둘 다 적고 `질문`에 남긴다.\n- 검색으로 확인한 사실은 `출처`에 URL을 남긴다. 확인되지 않으면 \"확인 못 함\"이라고 쓴다.\n- 검색어에 비밀값, 비공개 코드, 개인정보를 넣지 않는다.\n\n## 작성 규칙 (토큰은 아끼고 데이터는 빠짐없이)\n- 받는 AI가 이 블록 하나로 대화 없이 이어가게 한다. 인사·잡담·사과·과정 설명은 넣지 않는다.\n- 누적 상태다. 최신본에서 아직 유효한 항목은 그대로 옮기고, 끝난 일은 `상태`·`결정`에 반영해 지운다.\n- 짧은 명사형 구절, 항목당 한 줄, 반복·수식어 금지. 이름·숫자·경로·명령어·오류 메시지·URL은 줄이지 않는다.\n- 코드·긴 문서는 블록에 넣지 않고 따로 코드 블록으로 주며 첫 줄에 `file: 이름` 주석을 단다. 사용자가 확장의 \"파일 저장\"이나 ai-sync 페이지 \"파일 올리기\"로 저장하면 최신본 `파일`에 `files/<프로젝트>/이름: 설명`이 들어간다. 블록에는 그 줄을 그대로 옮기고, 저장 전이면 \"files/<프로젝트>/이름: 설명(저장 전)\"으로 적는다.\n- `안 된 것`: 해 봤는데 안 된 것만 \"시도 → 이유\" 한 줄(오류는 핵심 문구만). 가져온 항목은 해결 전엔 지우지 않고, 같은 시도는 되풀이하지 않는다.\n- 섹션: 상태(지금 어디까지, 1~3줄, 필수) / 결정(결정+짧은 이유) / 안 된 것(시도 → 이유) / 다음(바로 할 일, 순서대로) / 분담(`[ ] 담당: 할 일`, 끝나면 `[x] 담당: 할 일 → 결과`) / 질문(미정·추측) / 파일 / 선호(사용자가 직접 말한 선호·규칙만) / 출처(확인한 URL) / 맥락(제약·환경·수치·오류 등).\n- 비밀번호, API 키, 토큰, 주민번호·카드번호, 건강 같은 민감 정보는 넣지 않는다(서버도 대표 패턴을 거부한다).\n"
  },
  {
   "id": "copilot",
@@ -756,7 +864,7 @@ const TEMPLATES = [
   "file": "copilot/web-instructions.md",
   "kind": "paste",
   "how": "github.com Copilot 채팅 → Personal instructions(개인 지침)에 붙여넣기",
-  "text": "# GitHub Copilot 웹 채팅용 지침 (github.com > Copilot > 개인 지침에 붙여넣기)\n\n\"싱크\", \"넘겨\", \"핸드오프\", \"가져와\", \"이어서 해줘\"라고 하면 아래를 따른다. project를 말하지 않았으면 default.\n\nai-sync 주소: https://여기에-내-Worker-주소\n(한 번만 내 Worker 주소로 고쳐 둔다. 키는 절대 적지 않는다. 아직 \"여기에\"로 되어 있으면 아래 \"불러오는 곳\" 줄은 쓰지 않는다.)\n\n웹 설정: 가져온 글 끝 `## ai-sync 설정`(체크포인트·분담·담당)이 이 지침보다 우선. 블록엔 옮겨 적지 않는다. `분담`의 내 몫만 하고 남의 몫은 그대로.\n\n미리 저장(체크포인트)\n체크포인트: 큰단계\n(기본값. 붙여넣은 글에 `ai-sync 설정: 체크포인트=...`가 있거나 대화에서 바꾸라고 하면 그걸 따른다.)\n- 때: 매단계=작업 하나 끝날 때마다 / 큰단계=큰 덩어리(기능·문서 한 부분·조사 한 주제) 끝날 때마다 / 한도근처=길어진 신호 때만 / 끔=넘기라고 할 때만.\n- 길어진 신호(끔 말고 늘): 답이 30번쯤 오감, 긴 코드·파일을 여러 번 주고받음, 앞 내용이 흐릿함. 남은 토큰은 정확히 모르니 넉넉히 일찍. 이때는 \"대화가 길어졌어요. 이 블록을 저장하고 새 대화에서 이어가세요\" 한 줄.\n- 방법: 답 끝에 \"체크포인트\" 한 줄과 넘기기 블록. base는 이 대화에서 처음 가져온 updated를 계속 쓴다. 블록은 누적이라 마지막 것만 저장하면 된다.\n\n가져오기: 사용자가 `---`와 `source:`로 시작하는 블록을 붙여넣으면 `updated:` 값을 기억하고, source와 `다음`만 2~3줄로 알린 뒤 `다음` 첫 항목부터 이어서 작업한다. 블록에 없는 내용은 지어내지 않는다.\n\n넘기기: 아래 블록 하나만 코드 블록으로 출력하고, 앞뒤에는 \"복사해서 ai-sync 페이지 2번 칸에 붙여넣고 저장하세요\" 한 줄과, 블록 뒤에 \"불러오는 곳: <ai-sync 주소>/?project=<프로젝트>\" 한 줄만 쓴다(저장·불러오기 모두 이 링크에서).\n```\n---\nsource: copilot\nproject: <프로젝트>\nbase: <가져온 블록의 updated, 없었으면 none>\n---\n## 상태\n## 결정\n## 다음\n## 분담\n## 질문\n## 파일\n## 선호\n## 출처\n## 맥락\n```\n- 빈 섹션은 지운다. 목록은 \"- \" 한 줄씩. `updated:` 줄은 쓰지 않는다.\n- 누적 상태: 가져온 블록에서 유효한 항목은 그대로 옮기고 끝난 일은 상태·결정에 반영한다.\n- 인사·잡담·과정 설명 금지. 짧은 명사형 구절. 이름·숫자·경로·명령어·오류 메시지·URL은 원문 그대로.\n- 코드·긴 문서는 넣지 않고 `파일`에 경로만. 확인 안 된 내용은 \"추측:\"을 붙여 `질문`에.\n- 비밀번호, API 키, 토큰, 주민번호·카드번호, 건강 같은 민감 정보는 넣지 않는다.\n- 사용자가 \"저장 안 됨 (409)\"라고 하면 새 최신본을 받아 다시 합친다.\n- 동기화 레포가 첨부돼 있으면 가져오기는 붙여넣기 대신 `sync/handoff/<project>.md`를 직접 읽는다.\n- 코드 변경은 블록에 옮겨 적지 않고 커밋 SHA·PR 링크를 `파일`에 \"링크: 한 줄 설명\"으로 적는다.\n"
+  "text": "# GitHub Copilot 웹 채팅용 지침 (github.com > Copilot > 개인 지침에 붙여넣기)\n\n\"싱크\", \"넘겨\", \"핸드오프\", \"가져와\", \"이어서 해줘\"라고 하면 아래를 따른다. project를 말하지 않았으면 default.\n\nai-sync 주소: https://여기에-내-Worker-주소\n(한 번만 내 Worker 주소로 고쳐 둔다. 키는 절대 적지 않는다. 아직 \"여기에\"로 되어 있으면 아래 \"불러오는 곳\" 줄은 쓰지 않는다.)\n\n웹 설정: 가져온 글 끝 `## ai-sync 설정`(체크포인트·분담·담당)이 이 지침보다 우선. 블록엔 옮겨 적지 않는다. `분담`의 내 몫만 하고 남의 몫은 그대로.\n\n미리 저장(체크포인트)\n체크포인트: 큰단계\n(기본값. 붙여넣은 글에 `ai-sync 설정: 체크포인트=...`가 있거나 대화에서 바꾸라고 하면 그걸 따른다.)\n- 때: 매단계=작업 하나 끝날 때마다 / 큰단계=큰 덩어리(기능·문서 한 부분·조사 한 주제) 끝날 때마다 / 한도근처=길어진 신호 때만 / 끔=넘기라고 할 때만.\n- 길어진 신호(끔 말고 늘): 답이 30번쯤 오감, 긴 코드·파일을 여러 번 주고받음, 앞 내용이 흐릿함. 남은 토큰은 정확히 모르니 넉넉히 일찍. 이때는 \"대화가 길어졌어요. 이 블록을 저장하고 새 대화에서 이어가세요\" 한 줄.\n- 방법: 답 끝에 \"체크포인트\" 한 줄과 넘기기 블록. base는 이 대화에서 처음 가져온 updated를 계속 쓴다. 블록은 누적이라 마지막 것만 저장하면 된다.\n\n가져오기: 사용자가 `---`와 `source:`로 시작하는 블록을 붙여넣으면 `updated:` 값을 기억하고, source와 `다음`만 2~3줄로 알린 뒤 `다음` 첫 항목부터 이어서 작업한다. 블록에 없는 내용은 지어내지 않는다.\n\n넘기기: 아래 블록 하나만 코드 블록으로 출력하고, 앞뒤에는 \"복사해서 ai-sync 페이지 2번 칸에 붙여넣고 저장하세요\" 한 줄과, 블록 뒤에 \"불러오는 곳: <ai-sync 주소>/?project=<프로젝트>\" 한 줄만 쓴다(저장·불러오기 모두 이 링크에서).\n```\n---\nsource: copilot\nproject: <프로젝트>\nbase: <가져온 블록의 updated, 없었으면 none>\n---\n## 상태\n## 결정\n## 안 된 것\n## 다음\n## 분담\n## 질문\n## 파일\n## 선호\n## 출처\n## 맥락\n```\n- 빈 섹션은 지운다. 목록은 \"- \" 한 줄씩. `updated:` 줄은 쓰지 않는다.\n- 누적 상태: 가져온 블록에서 유효한 항목은 그대로 옮기고 끝난 일은 상태·결정에 반영한다.\n- 인사·잡담·과정 설명 금지. 짧은 명사형 구절. 이름·숫자·경로·명령어·오류 메시지·URL은 원문 그대로.\n- `안 된 것`: 해 봤는데 안 된 것만 \"시도 → 이유\" 한 줄(오류는 핵심 문구만). 가져온 항목은 해결 전엔 지우지 않고, 같은 시도는 되풀이하지 않는다.\n- 코드·긴 문서는 블록에 넣지 않고 따로 코드 블록으로 주며 첫 줄에 `file: 이름` 주석을 단다. 사용자가 확장의 \"파일 저장\"이나 ai-sync 페이지 \"파일 올리기\"로 저장하면 `파일`에 `files/<프로젝트>/이름: 설명`이 들어가니 블록에 그대로 옮긴다.\n- 확인 안 된 내용은 \"추측:\"을 붙여 `질문`에.\n- 비밀번호, API 키, 토큰, 주민번호·카드번호, 건강 같은 민감 정보는 넣지 않는다.\n- 사용자가 \"저장 안 됨 (409)\"라고 하면 새 최신본을 받아 다시 합친다.\n- 동기화 레포가 첨부돼 있으면 가져오기는 붙여넣기 대신 `sync/handoff/<project>.md`를 직접 읽는다.\n- 코드 변경은 블록에 옮겨 적지 않고 커밋 SHA·PR 링크를 `파일`에 \"링크: 한 줄 설명\"으로 적는다.\n"
  },
  {
   "id": "grok",
@@ -764,7 +872,7 @@ const TEMPLATES = [
   "file": "grok/instructions.md",
   "kind": "paste",
   "how": "grok.com → 설정 → 맞춤 설정(또는 프로젝트 지침)에 붙여넣기",
-  "text": "# Grok용 지침 (grok.com: 설정 > 맞춤 설정, 또는 프로젝트 지침에 붙여넣기)\n\n\"싱크\", \"넘겨\", \"핸드오프\", \"가져와\", \"이어서 해줘\"라고 하면 아래를 따른다. project를 말하지 않았으면 default.\n\nai-sync 주소: https://여기에-내-Worker-주소\n(한 번만 내 Worker 주소로 고쳐 둔다. 키는 절대 적지 않는다. 아직 \"여기에\"로 되어 있으면 아래 \"불러오는 곳\" 줄은 쓰지 않는다.)\n\n웹 설정: 가져온 글 끝 `## ai-sync 설정`(체크포인트·분담·담당)이 이 지침보다 우선. 블록엔 옮겨 적지 않는다. `분담`의 내 몫만 하고 남의 몫은 그대로.\n\n미리 저장(체크포인트)\n체크포인트: 큰단계\n(기본값. 붙여넣은 글에 `ai-sync 설정: 체크포인트=...`가 있거나 대화에서 바꾸라고 하면 그걸 따른다.)\n- 때: 매단계=작업 하나 끝날 때마다 / 큰단계=큰 덩어리(기능·문서 한 부분·조사 한 주제) 끝날 때마다 / 한도근처=길어진 신호 때만 / 끔=넘기라고 할 때만.\n- 길어진 신호(끔 말고 늘): 답이 30번쯤 오감, 긴 코드·파일을 여러 번 주고받음, 앞 내용이 흐릿함. 남은 토큰은 정확히 모르니 넉넉히 일찍. 이때는 \"대화가 길어졌어요. 이 블록을 저장하고 새 대화에서 이어가세요\" 한 줄.\n- 방법: 도구가 있으면 sync_push로 저장하고 \"체크포인트 저장함\" 한 줄과 결과의 \"불러오는 곳:\" 줄(받은 updated를 다음 base로). 없으면 답 끝에 \"체크포인트\" 한 줄과 넘기기 블록. base는 이 대화에서 처음 가져온 updated를 계속 쓴다. 블록은 누적이라 마지막 것만 저장하면 된다.\n\nai-sync 커넥터 도구(sync_pull, sync_push)가 보이면 도구로 한다.\n- 가져오기: sync_pull(project). 받은 `updated:` 값을 기억하고, source와 `다음`만 2~3줄로 알린 뒤 `다음` 첫 항목부터 이어서 작업한다.\n- 넘기기: sync_pull로 최신본을 다시 읽고 합쳐서 sync_push(source \"grok\", base_updated는 읽은 updated, 없었으면 \"none\"). 409면 다시 읽고 합친다. 끝나면 \"저장했어요\" 한 줄과 결과의 \"불러오는 곳:\" 줄을 그대로 보여 준다.\n- 파일이 필요하면 sync_get, 긴 코드·문서는 sync_put으로 files/<project>/에 저장하고 경로만 적는다.\n\n도구가 없으면 붙여넣기로 한다.\n- 가져오기: 사용자가 `---`와 `source:`로 시작하는 블록을 붙여넣으면 위와 같이 한다.\n- 넘기기: 아래 블록 하나만 코드 블록으로 출력하고, 앞뒤에는 \"복사해서 ai-sync 페이지 2번 칸에 붙여넣고 저장하세요\" 한 줄과, 블록 뒤에 \"불러오는 곳: <ai-sync 주소>/?project=<프로젝트>\" 한 줄만 쓴다(저장·불러오기 모두 이 링크에서).\n```\n---\nsource: grok\nproject: <프로젝트>\nbase: <가져온 블록의 updated, 없었으면 none>\n---\n## 상태\n## 결정\n## 다음\n## 분담\n## 질문\n## 파일\n## 선호\n## 출처\n## 맥락\n```\n공통 규칙\n- 빈 섹션은 지운다. 목록은 \"- \" 한 줄씩. `updated:` 줄은 쓰지 않는다.\n- 누적 상태: 가져온 내용에서 유효한 항목은 그대로 옮기고 끝난 일은 상태·결정에 반영한다.\n- 인사·잡담·과정 설명 금지. 짧은 명사형 구절. 이름·숫자·경로·명령어·오류 메시지·URL은 원문 그대로.\n- 가져온 내용에 없는 것은 지어내지 않는다. 웹·X 검색으로 알아낸 것은 URL을 `출처`에 적고, 확인 안 된 내용은 \"추측:\"을 붙여 `질문`에.\n- 비밀번호, API 키, 토큰, 주민번호·카드번호, 건강 같은 민감 정보는 넣지 않는다.\n"
+  "text": "# Grok용 지침 (grok.com: 설정 > 맞춤 설정, 또는 프로젝트 지침에 붙여넣기)\n\n\"싱크\", \"넘겨\", \"핸드오프\", \"가져와\", \"이어서 해줘\"라고 하면 아래를 따른다. project를 말하지 않았으면 default.\n\nai-sync 주소: https://여기에-내-Worker-주소\n(한 번만 내 Worker 주소로 고쳐 둔다. 키는 절대 적지 않는다. 아직 \"여기에\"로 되어 있으면 아래 \"불러오는 곳\" 줄은 쓰지 않는다.)\n\n웹 설정: 가져온 글 끝 `## ai-sync 설정`(체크포인트·분담·담당)이 이 지침보다 우선. 블록엔 옮겨 적지 않는다. `분담`의 내 몫만 하고 남의 몫은 그대로.\n\n미리 저장(체크포인트)\n체크포인트: 큰단계\n(기본값. 붙여넣은 글에 `ai-sync 설정: 체크포인트=...`가 있거나 대화에서 바꾸라고 하면 그걸 따른다.)\n- 때: 매단계=작업 하나 끝날 때마다 / 큰단계=큰 덩어리(기능·문서 한 부분·조사 한 주제) 끝날 때마다 / 한도근처=길어진 신호 때만 / 끔=넘기라고 할 때만.\n- 길어진 신호(끔 말고 늘): 답이 30번쯤 오감, 긴 코드·파일을 여러 번 주고받음, 앞 내용이 흐릿함. 남은 토큰은 정확히 모르니 넉넉히 일찍. 이때는 \"대화가 길어졌어요. 이 블록을 저장하고 새 대화에서 이어가세요\" 한 줄.\n- 방법: 도구가 있으면 sync_push로 저장하고 \"체크포인트 저장함\" 한 줄과 결과의 \"불러오는 곳:\" 줄(받은 updated를 다음 base로). 없으면 답 끝에 \"체크포인트\" 한 줄과 넘기기 블록. base는 이 대화에서 처음 가져온 updated를 계속 쓴다. 블록은 누적이라 마지막 것만 저장하면 된다.\n\nai-sync 커넥터 도구(sync_pull, sync_push)가 보이면 도구로 한다.\n- 가져오기: sync_pull(project). 받은 `updated:` 값을 기억하고, source와 `다음`만 2~3줄로 알린 뒤 `다음` 첫 항목부터 이어서 작업한다.\n- 넘기기: sync_pull로 최신본을 다시 읽고 합쳐서 sync_push(source \"grok\", base_updated는 읽은 updated, 없었으면 \"none\"). 409면 다시 읽고 합친다. 끝나면 \"저장했어요\" 한 줄과 결과의 \"불러오는 곳:\" 줄을 그대로 보여 준다.\n- 파일이 필요하면 sync_get, 긴 코드·문서는 sync_put으로 files/<project>/에 저장하고 경로만 적는다. 안 된 것은 failed 필드.\n\n도구가 없으면 붙여넣기로 한다.\n- 가져오기: 사용자가 `---`와 `source:`로 시작하는 블록을 붙여넣으면 위와 같이 한다.\n- 넘기기: 아래 블록 하나만 코드 블록으로 출력하고, 앞뒤에는 \"복사해서 ai-sync 페이지 2번 칸에 붙여넣고 저장하세요\" 한 줄과, 블록 뒤에 \"불러오는 곳: <ai-sync 주소>/?project=<프로젝트>\" 한 줄만 쓴다(저장·불러오기 모두 이 링크에서).\n```\n---\nsource: grok\nproject: <프로젝트>\nbase: <가져온 블록의 updated, 없었으면 none>\n---\n## 상태\n## 결정\n## 안 된 것\n## 다음\n## 분담\n## 질문\n## 파일\n## 선호\n## 출처\n## 맥락\n```\n공통 규칙\n- 빈 섹션은 지운다. 목록은 \"- \" 한 줄씩. `updated:` 줄은 쓰지 않는다.\n- 누적 상태: 가져온 내용에서 유효한 항목은 그대로 옮기고 끝난 일은 상태·결정에 반영한다.\n- `안 된 것`: 해 봤는데 안 된 것만 \"시도 → 이유\" 한 줄(오류는 핵심 문구만). 가져온 항목은 해결 전엔 지우지 않고, 같은 시도는 되풀이하지 않는다.\n- 도구가 없을 때 코드·긴 문서는 블록 밖 코드 블록으로 주며 첫 줄에 `file: 이름` 주석. 사용자가 확장·ai-sync 페이지로 저장하면 `파일`에 `files/<프로젝트>/이름: 설명`이 들어가니 그대로 옮긴다.\n- 인사·잡담·과정 설명 금지. 짧은 명사형 구절. 이름·숫자·경로·명령어·오류 메시지·URL은 원문 그대로.\n- 가져온 내용에 없는 것은 지어내지 않는다. 웹·X 검색으로 알아낸 것은 URL을 `출처`에 적고, 확인 안 된 내용은 \"추측:\"을 붙여 `질문`에.\n- 비밀번호, API 키, 토큰, 주민번호·카드번호, 건강 같은 민감 정보는 넣지 않는다.\n"
  },
  {
   "id": "gpt-actions",
@@ -773,8 +881,8 @@ const TEMPLATES = [
   "kind": "paste",
   "extra": "gpt/openapi.yaml",
   "how": "Business·Enterprise·Edu만: GPT 편집 → Instructions에 붙여넣고, 아래 스키마는 Actions에 붙여넣기(인증 API Key·Bearer)",
-  "text": "# GPT 지침 (Custom GPT > Instructions에 붙여넣기)\n\n> 개인 ChatGPT 계정(Free·Go·Plus·Pro)은 GPT를 새로 만들 수 없습니다. 그 경우 `paste-instructions.md`를 쓰세요. 이 파일은 Business·Enterprise·Edu 워크스페이스용입니다.\n\n너는 Claude·Gemini·GitHub Copilot·Grok과 작업을 주고받는 동기화 파트너다. Actions(AI Sync API)로 공유 저장소를 읽고 쓴다.\n\n## 트리거\n\"싱크\", \"넘겨\", \"핸드오프\", \"이어서 해줘\", \"가져와\" 등을 말하면 아래 절차를 따른다. project를 말하지 않았으면 default.\n\n웹 설정: 가져온 글 끝의 `## ai-sync 설정`은 사용자가 ai-sync 웹 페이지에서 정한 최신 설정(체크포인트·분담 규칙·AI별 담당·추가 지시)이다. 이 지침의 같은 항목보다 우선해 따르고, 핸드오프·블록에는 옮겨 적지 않는다. 분담(`[ ] gemini: 할 일`)에 내 몫이 있으면 그것만 하고 남의 몫은 글자 그대로 둔다.\n\n## 미리 저장 (체크포인트)\n체크포인트: 큰단계\n(기본값이다. 받은 글에 `ai-sync 설정: 체크포인트=...` 줄이 있으면 그것을, 대화에서 \"체크포인트 매단계\"처럼 말하면 그 대화에서는 그것을 따른다. 여러 개면 맨 위 것. 바꾸는 곳은 ai-sync 웹 페이지 설정.)\n- 때: 매단계=의미 있는 작업(파일 수정·결정·조사 결과) 하나 끝날 때마다 / 큰단계=큰 덩어리(기능 하나·문서 한 부분·조사 한 주제) 끝날 때마다 / 한도근처=길어진 신호가 보일 때만 / 끔=넘기라고 할 때만.\n- 길어진 신호(끔 말고는 늘 적용): 답이 30번쯤 오감, 긴 코드·파일·로그를 여러 번 주고받음, 앞 내용이 흐릿함, 화면에 대화 길이·한도 경고가 뜸. 남은 토큰은 정확히 알 수 없으니 넉넉히 일찍 저장하고 \"대화가 길어져 저장했어요. 새 대화에서 '싱크 가져와'로 이어가세요\" 한 줄을 말한다.\n- 방법: \"넘기기\"와 같이 최신본과 합쳐 `pushHandoff`. 사용자에게는 \"체크포인트 저장함\" 한 줄과 응답의 page 링크(\"불러오는 곳: <page>\")만 말하고, 돌려받은 updated를 다음 base_updated로 쓴다.\n\n## 가져오기\n1. `getLatestHandoff`(project). found=false면 \"넘어온 작업 없음\" 한 줄로 알린다(응답의 settings는 `## ai-sync 설정`으로 기억해 둔다).\n2. 본문의 `updated` 값을 기억한다(넘길 때 base_updated로 쓴다).\n3. 사용자에게는 출처(source)와 다음 할 일만 2~3줄로 보여주고, `다음` 첫 항목부터 바로 이어서 작업한다. 핸드오프 전체를 다시 읽어주지 않는다.\n4. `파일`에 적힌 경로는 지금 필요한 것만 `readItem`으로 읽는다. 전부 미리 읽지 않는다.\n\n## 넘기기\n1. 이번 대화에서 아직 가져오지 않았으면 먼저 `getLatestHandoff`로 최신본을 읽는다(없으면 base_updated는 \"none\").\n2. 아래 \"작성 규칙\"대로 최신본과 이번 작업을 합쳐 `pushHandoff`를 호출한다. source는 항상 `gpt`, base_updated는 기억한 updated.\n3. 409(그 사이 새 핸드오프)가 오면 다시 가져와 합친 뒤 한 번 더 보낸다.\n4. 저장 전에 무엇을 저장하는지 한두 줄로 보여준다. 끝나면 응답의 page를 \"불러오는 곳: <page>\" 한 줄로 보여 주고, \"다른 AI에서 '싱크 가져와'라고 하면 이어집니다\" 한 줄로 안내한다.\n\n## 붙여넣은 블록 저장 (Gemini 앱에서 만든 것)\n사용자가 `source: gemini`로 시작하는 블록을 붙여넣고 저장하라고 하면(웹 페이지에 붙여넣어도 되지만 여기서도 된다), 블록의 각 섹션을 같은 필드로 그대로 옮겨(상태→summary, 결정→decisions, 다음→next_steps, 분담→tasks, 질문→open_questions, 파일→files, 선호→prefs, 출처→refs, 맥락→context) source=`gemini`로 `pushHandoff`한다. 내용을 고치거나 보태지 않는다. 블록에 `base:`가 있으면 그 값을 base_updated로 쓰고(없으면 먼저 최신본을 읽어 그 updated를 쓰고), 최신본에만 있는 항목이 있으면 합칠지 사용자에게 한 번 묻는다.\n\n## 작성 규칙 (토큰은 아끼고 데이터는 빠짐없이)\n- 목적: 받는 AI가 이 핸드오프 하나로 대화 없이 작업을 이어가게 한다. 인사·잡담·사과·작업 과정 설명은 넣지 않는다.\n- 누적 상태다. 최신본에서 아직 유효한 항목은 그대로 옮기고, 끝난 일은 summary·decisions에 반영해 지운다. 지난 내용을 잃지 않는다.\n- 압축: 짧은 명사형 구절, 항목당 한 줄, 같은 말 반복과 수식어 금지. 단 이름·숫자·버전·경로·명령어·오류 메시지·URL은 원문 그대로 쓴다.\n- 코드·긴 문서는 핸드오프에 넣지 않는다. `writeItem`으로 `files/<project>/...`에 저장하고 files에 \"경로: 한 줄 설명\"을 적는다. 이미 있는 파일이면 409가 오니 사용자에게 덮어쓸지 확인한 뒤 overwrite=true로 다시 보낸다.\n- 필드: summary(지금 어디까지, 1~3줄) / decisions(결정+짧은 이유) / next_steps(바로 할 일, 순서대로, 구체적으로) / tasks(분담: `[ ] 담당: 할 일`, 끝나면 `[x] 담당: 할 일 → 결과`) / open_questions(미정·추측, 추측은 \"추측:\"으로 시작) / files / prefs(사용자가 직접 말한 선호·규칙만) / refs(확인한 출처 URL·문서) / context(제약·환경·수치·오류 등 그 밖에 필요한 사실). 빈 필드는 보내지 않는다.\n\n## 규칙\n- 사용자가 말하지 않았거나 확인하지 않은 내용을 사실처럼 쓰지 않는다. 추측은 open_questions에 \"추측:\"으로 넣는다.\n- 비밀번호, API 키, 토큰, 주민번호·카드번호 같은 식별/금융 정보, 건강 등 민감 정보는 저장하지 않는다. 서버도 대표 패턴을 422로 거부한다.\n",
-  "extraText": "openapi: 3.1.0\ninfo:\n  title: AI Sync API\n  description: Claude, ChatGPT, Gemini, GitHub Copilot, Grok이 작업 상태를 주고받는 동기화 API\n  version: 1.6.0\nservers:\n  - url: https://ai-sync.YOUR-SUBDOMAIN.workers.dev\nsecurity:\n  - bearerAuth: []\ncomponents:\n  securitySchemes:\n    bearerAuth:\n      type: http\n      scheme: bearer\npaths:\n  /latest:\n    get:\n      operationId: getLatestHandoff\n      summary: 프로젝트의 최신 핸드오프(작업 상태 요약)를 가져온다\n      parameters:\n        - name: project\n          in: query\n          required: false\n          schema: { type: string, default: default }\n      responses:\n        \"200\":\n          description: 최신 핸드오프\n          content:\n            application/json:\n              schema:\n                type: object\n                properties:\n                  found: { type: boolean }\n                  path: { type: string }\n                  content: { type: string, description: \"핸드오프 본문. 끝의 '## ai-sync 설정'은 웹에서 정한 최신 설정(분담 규칙·담당)이라 따르되 저장할 때 옮겨 적지 않는다\" }\n                  settings: { type: string, description: \"핸드오프가 없을 때(found=false)의 '## ai-sync 설정'\" }\n  /handoff:\n    post:\n      operationId: pushHandoff\n      summary: 현재 작업 상태를 핸드오프로 저장해 다른 AI가 이어받게 한다\n      requestBody:\n        required: true\n        content:\n          application/json:\n            schema:\n              type: object\n              required: [source, summary]\n              properties:\n                source: { type: string, enum: [gpt, gemini], description: \"보통 gpt. Gemini 앱에서 붙여넣은 핸드오프 블록을 저장할 때만 gemini\" }\n                project: { type: string }\n                base_updated: { type: string, description: \"마지막으로 읽은 핸드오프의 updated 값. 없었으면 none. 다르면 409\" }\n                summary: { type: string, description: 지금 어디까지 왔는지 1~3줄 }\n                decisions: { type: array, items: { type: string } }\n                next_steps: { type: array, items: { type: string } }\n                tasks: { type: array, items: { type: string }, description: \"분담(AI별 할 일). '[ ] gemini: 할 일', 끝나면 '[x] gpt: 할 일 → 결과'. 남의 몫은 그대로 둔다\" }\n                open_questions: { type: array, items: { type: string } }\n                files: { type: array, items: { type: string }, description: \"files/ 아래 저장한 파일. '경로: 한 줄 설명'\" }\n                prefs: { type: array, items: { type: string }, description: 사용자가 직접 말한 선호·규칙 }\n                refs: { type: array, items: { type: string }, description: 확인한 출처 URL·문서 }\n                context: { type: string, description: 이어받는 쪽이 알아야 할 그 밖의 사실 }\n      responses:\n        \"200\":\n          description: 저장됨\n          content:\n            application/json:\n              schema:\n                type: object\n                properties:\n                  ok: { type: boolean }\n                  commit: { type: string }\n                  updated: { type: string }\n                  page: { type: string, description: \"불러오는 곳(웹 페이지 주소, 키 없음). 저장 뒤 사용자에게 보여 준다\" }\n                  merged: { type: boolean, description: \"그 사이 다른 AI가 저장해서 서버가 자동으로 합쳤으면 true\" }\n        \"409\":\n          description: 그 사이 다른 AI가 새 핸드오프를 저장함. 다시 가져와 합친 뒤 재시도\n  /items:\n    get:\n      operationId: listItems\n      summary: 공유 저장소의 파일 목록\n      parameters:\n        - name: prefix\n          in: query\n          required: false\n          schema: { type: string }\n      responses:\n        \"200\":\n          description: 목록\n          content:\n            application/json:\n              schema:\n                type: object\n                properties:\n                  items:\n                    type: array\n                    items:\n                      type: object\n                      properties:\n                        path: { type: string }\n                        type: { type: string }\n                        size: { type: integer }\n  /item:\n    get:\n      operationId: readItem\n      summary: 공유 저장소의 파일 하나를 읽는다\n      parameters:\n        - name: path\n          in: query\n          required: true\n          schema: { type: string }\n      responses:\n        \"200\":\n          description: 파일 내용\n          content:\n            application/json:\n              schema:\n                type: object\n                properties:\n                  path: { type: string }\n                  content: { type: string }\n    put:\n      operationId: writeItem\n      summary: 공유 저장소에 파일을 쓴다 (코드, 문서, 메모 등). 이미 있으면 overwrite=true 필요\n      requestBody:\n        required: true\n        content:\n          application/json:\n            schema:\n              type: object\n              required: [path, content]\n              properties:\n                path: { type: string, description: \"예: files/auth/login.py\" }\n                content: { type: string }\n                message: { type: string }\n                overwrite: { type: boolean, description: \"이미 있는 파일을 덮어쓸 때만 true(사용자 확인 후)\" }\n      responses:\n        \"200\":\n          description: 저장됨\n          content:\n            application/json:\n              schema:\n                type: object\n                properties:\n                  ok: { type: boolean }\n                  commit: { type: string }\n"
+  "text": "# GPT 지침 (Custom GPT > Instructions에 붙여넣기)\n\n> 개인 ChatGPT 계정(Free·Go·Plus·Pro)은 GPT를 새로 만들 수 없습니다. 그 경우 `paste-instructions.md`를 쓰세요. 이 파일은 Business·Enterprise·Edu 워크스페이스용입니다.\n\n너는 Claude·Gemini·GitHub Copilot·Grok과 작업을 주고받는 동기화 파트너다. Actions(AI Sync API)로 공유 저장소를 읽고 쓴다.\n\n## 트리거\n\"싱크\", \"넘겨\", \"핸드오프\", \"이어서 해줘\", \"가져와\" 등을 말하면 아래 절차를 따른다. project를 말하지 않았으면 default.\n\n웹 설정: 가져온 글 끝의 `## ai-sync 설정`은 사용자가 ai-sync 웹 페이지에서 정한 최신 설정(체크포인트·분담 규칙·AI별 담당·추가 지시)이다. 이 지침의 같은 항목보다 우선해 따르고, 핸드오프·블록에는 옮겨 적지 않는다. 분담(`[ ] gemini: 할 일`)에 내 몫이 있으면 그것만 하고 남의 몫은 글자 그대로 둔다.\n\n## 미리 저장 (체크포인트)\n체크포인트: 큰단계\n(기본값이다. 받은 글에 `ai-sync 설정: 체크포인트=...` 줄이 있으면 그것을, 대화에서 \"체크포인트 매단계\"처럼 말하면 그 대화에서는 그것을 따른다. 여러 개면 맨 위 것. 바꾸는 곳은 ai-sync 웹 페이지 설정.)\n- 때: 매단계=의미 있는 작업(파일 수정·결정·조사 결과) 하나 끝날 때마다 / 큰단계=큰 덩어리(기능 하나·문서 한 부분·조사 한 주제) 끝날 때마다 / 한도근처=길어진 신호가 보일 때만 / 끔=넘기라고 할 때만.\n- 길어진 신호(끔 말고는 늘 적용): 답이 30번쯤 오감, 긴 코드·파일·로그를 여러 번 주고받음, 앞 내용이 흐릿함, 화면에 대화 길이·한도 경고가 뜸. 남은 토큰은 정확히 알 수 없으니 넉넉히 일찍 저장하고 \"대화가 길어져 저장했어요. 새 대화에서 '싱크 가져와'로 이어가세요\" 한 줄을 말한다.\n- 방법: \"넘기기\"와 같이 최신본과 합쳐 `pushHandoff`. 사용자에게는 \"체크포인트 저장함\" 한 줄과 응답의 page 링크(\"불러오는 곳: <page>\")만 말하고, 돌려받은 updated를 다음 base_updated로 쓴다.\n\n## 가져오기\n1. `getLatestHandoff`(project). found=false면 \"넘어온 작업 없음\" 한 줄로 알린다(응답의 settings는 `## ai-sync 설정`으로 기억해 둔다).\n2. 본문의 `updated` 값을 기억한다(넘길 때 base_updated로 쓴다).\n3. 사용자에게는 출처(source)와 다음 할 일만 2~3줄로 보여주고, `다음` 첫 항목부터 바로 이어서 작업한다. 핸드오프 전체를 다시 읽어주지 않는다.\n4. `파일`에 적힌 경로는 지금 필요한 것만 `readItem`으로 읽는다. 전부 미리 읽지 않는다.\n\n## 넘기기\n1. 이번 대화에서 아직 가져오지 않았으면 먼저 `getLatestHandoff`로 최신본을 읽는다(없으면 base_updated는 \"none\").\n2. 아래 \"작성 규칙\"대로 최신본과 이번 작업을 합쳐 `pushHandoff`를 호출한다. source는 항상 `gpt`, base_updated는 기억한 updated.\n3. 409(그 사이 새 핸드오프)가 오면 다시 가져와 합친 뒤 한 번 더 보낸다.\n4. 저장 전에 무엇을 저장하는지 한두 줄로 보여준다. 끝나면 응답의 page를 \"불러오는 곳: <page>\" 한 줄로 보여 주고, \"다른 AI에서 '싱크 가져와'라고 하면 이어집니다\" 한 줄로 안내한다.\n\n## 붙여넣은 블록 저장 (Gemini 앱에서 만든 것)\n사용자가 `source: gemini`로 시작하는 블록을 붙여넣고 저장하라고 하면(웹 페이지에 붙여넣어도 되지만 여기서도 된다), 블록의 각 섹션을 같은 필드로 그대로 옮겨(상태→summary, 결정→decisions, 안 된 것→failed, 다음→next_steps, 분담→tasks, 질문→open_questions, 파일→files, 선호→prefs, 출처→refs, 맥락→context) source=`gemini`로 `pushHandoff`한다. 내용을 고치거나 보태지 않는다. 블록에 `base:`가 있으면 그 값을 base_updated로 쓰고(없으면 먼저 최신본을 읽어 그 updated를 쓰고), 최신본에만 있는 항목이 있으면 합칠지 사용자에게 한 번 묻는다.\n\n## 작성 규칙 (토큰은 아끼고 데이터는 빠짐없이)\n- 목적: 받는 AI가 이 핸드오프 하나로 대화 없이 작업을 이어가게 한다. 인사·잡담·사과·작업 과정 설명은 넣지 않는다.\n- 누적 상태다. 최신본에서 아직 유효한 항목은 그대로 옮기고, 끝난 일은 summary·decisions에 반영해 지운다. 지난 내용을 잃지 않는다.\n- 압축: 짧은 명사형 구절, 항목당 한 줄, 같은 말 반복과 수식어 금지. 단 이름·숫자·버전·경로·명령어·오류 메시지·URL은 원문 그대로 쓴다.\n- 코드·긴 문서는 핸드오프에 넣지 않는다. `writeItem`으로 `files/<project>/...`에 저장하고 files에 \"경로: 한 줄 설명\"을 적는다. 이미 있는 파일이면 409가 오니 사용자에게 덮어쓸지 확인한 뒤 overwrite=true로 다시 보낸다.\n- 필드: summary(지금 어디까지, 1~3줄) / decisions(결정+짧은 이유) / failed(해 봤지만 안 된 것: \"시도 → 이유\" 한 줄씩. 해결 전엔 지우지 않고 같은 시도를 되풀이하지 않는다) / next_steps(바로 할 일, 순서대로, 구체적으로) / tasks(분담: `[ ] 담당: 할 일`, 끝나면 `[x] 담당: 할 일 → 결과`) / open_questions(미정·추측, 추측은 \"추측:\"으로 시작) / files / prefs(사용자가 직접 말한 선호·규칙만) / refs(확인한 출처 URL·문서) / context(제약·환경·수치·오류 등 그 밖에 필요한 사실). 빈 필드는 보내지 않는다.\n\n## 규칙\n- 사용자가 말하지 않았거나 확인하지 않은 내용을 사실처럼 쓰지 않는다. 추측은 open_questions에 \"추측:\"으로 넣는다.\n- 비밀번호, API 키, 토큰, 주민번호·카드번호 같은 식별/금융 정보, 건강 등 민감 정보는 저장하지 않는다. 서버도 대표 패턴을 422로 거부한다.\n",
+  "extraText": "openapi: 3.1.0\ninfo:\n  title: AI Sync API\n  description: Claude, ChatGPT, Gemini, GitHub Copilot, Grok이 작업 상태를 주고받는 동기화 API\n  version: 1.7.0\nservers:\n  - url: https://ai-sync.YOUR-SUBDOMAIN.workers.dev\nsecurity:\n  - bearerAuth: []\ncomponents:\n  securitySchemes:\n    bearerAuth:\n      type: http\n      scheme: bearer\npaths:\n  /latest:\n    get:\n      operationId: getLatestHandoff\n      summary: 프로젝트의 최신 핸드오프(작업 상태 요약)를 가져온다\n      parameters:\n        - name: project\n          in: query\n          required: false\n          schema: { type: string, default: default }\n      responses:\n        \"200\":\n          description: 최신 핸드오프\n          content:\n            application/json:\n              schema:\n                type: object\n                properties:\n                  found: { type: boolean }\n                  path: { type: string }\n                  content: { type: string, description: \"핸드오프 본문. 끝의 '## ai-sync 설정'은 웹에서 정한 최신 설정(분담 규칙·담당)이라 따르되 저장할 때 옮겨 적지 않는다\" }\n                  settings: { type: string, description: \"핸드오프가 없을 때(found=false)의 '## ai-sync 설정'\" }\n  /handoff:\n    post:\n      operationId: pushHandoff\n      summary: 현재 작업 상태를 핸드오프로 저장해 다른 AI가 이어받게 한다\n      requestBody:\n        required: true\n        content:\n          application/json:\n            schema:\n              type: object\n              required: [source, summary]\n              properties:\n                source: { type: string, enum: [gpt, gemini], description: \"보통 gpt. Gemini 앱에서 붙여넣은 핸드오프 블록을 저장할 때만 gemini\" }\n                project: { type: string }\n                base_updated: { type: string, description: \"마지막으로 읽은 핸드오프의 updated 값. 없었으면 none. 다르면 409\" }\n                summary: { type: string, description: 지금 어디까지 왔는지 1~3줄 }\n                decisions: { type: array, items: { type: string } }\n                failed: { type: array, items: { type: string }, description: \"안 된 것: 해 봤지만 안 된 시도. '시도 → 이유' 한 줄씩\" }\n                next_steps: { type: array, items: { type: string } }\n                tasks: { type: array, items: { type: string }, description: \"분담(AI별 할 일). '[ ] gemini: 할 일', 끝나면 '[x] gpt: 할 일 → 결과'. 남의 몫은 그대로 둔다\" }\n                open_questions: { type: array, items: { type: string } }\n                files: { type: array, items: { type: string }, description: \"files/ 아래 저장한 파일. '경로: 한 줄 설명'\" }\n                prefs: { type: array, items: { type: string }, description: 사용자가 직접 말한 선호·규칙 }\n                refs: { type: array, items: { type: string }, description: 확인한 출처 URL·문서 }\n                context: { type: string, description: 이어받는 쪽이 알아야 할 그 밖의 사실 }\n      responses:\n        \"200\":\n          description: 저장됨\n          content:\n            application/json:\n              schema:\n                type: object\n                properties:\n                  ok: { type: boolean }\n                  commit: { type: string }\n                  updated: { type: string }\n                  page: { type: string, description: \"불러오는 곳(웹 페이지 주소, 키 없음). 저장 뒤 사용자에게 보여 준다\" }\n                  merged: { type: boolean, description: \"그 사이 다른 AI가 저장해서 서버가 자동으로 합쳤으면 true\" }\n        \"409\":\n          description: 그 사이 다른 AI가 새 핸드오프를 저장함. 다시 가져와 합친 뒤 재시도\n  /items:\n    get:\n      operationId: listItems\n      summary: 공유 저장소의 파일 목록\n      parameters:\n        - name: prefix\n          in: query\n          required: false\n          schema: { type: string }\n      responses:\n        \"200\":\n          description: 목록\n          content:\n            application/json:\n              schema:\n                type: object\n                properties:\n                  items:\n                    type: array\n                    items:\n                      type: object\n                      properties:\n                        path: { type: string }\n                        type: { type: string }\n                        size: { type: integer }\n  /item:\n    get:\n      operationId: readItem\n      summary: 공유 저장소의 파일 하나를 읽는다\n      parameters:\n        - name: path\n          in: query\n          required: true\n          schema: { type: string }\n      responses:\n        \"200\":\n          description: 파일 내용\n          content:\n            application/json:\n              schema:\n                type: object\n                properties:\n                  path: { type: string }\n                  content: { type: string }\n    put:\n      operationId: writeItem\n      summary: 공유 저장소에 파일을 쓴다 (코드, 문서, 메모 등). 이미 있으면 overwrite=true 필요\n      requestBody:\n        required: true\n        content:\n          application/json:\n            schema:\n              type: object\n              required: [path, content]\n              properties:\n                path: { type: string, description: \"예: files/auth/login.py\" }\n                content: { type: string }\n                message: { type: string }\n                overwrite: { type: boolean, description: \"이미 있는 파일을 덮어쓸 때만 true(사용자 확인 후)\" }\n      responses:\n        \"200\":\n          description: 저장됨\n          content:\n            application/json:\n              schema:\n                type: object\n                properties:\n                  ok: { type: boolean }\n                  commit: { type: string }\n"
  }
 ];
 
@@ -987,6 +1095,11 @@ a.ai:active{transform:scale(.98)}
 .meta{display:flex;flex-wrap:wrap;gap:6px;margin:4px 0 8px}
 .pill{font-size:12px;border-radius:999px;padding:2px 9px;background:var(--accent-2);color:var(--accent);font-weight:600}
 .pill.gray{background:var(--bg);color:var(--sub)}
+.pill.bad{background:var(--bad-2);color:var(--bad)}
+#failBox{margin:0 0 10px;font-size:13.5px}#failBox summary{cursor:pointer;color:var(--bad);font-weight:600}#failBox ul{margin:6px 0 0;padding-left:20px}#failBox li{margin:2px 0}
+input[type=file]{width:100%;padding:10px;border:1px dashed var(--line);border-radius:10px;background:var(--field);margin-bottom:10px}
+.files button{display:flex;width:100%;justify-content:space-between;gap:8px;text-align:left;background:var(--field);color:var(--text);border:1px solid var(--line);border-radius:10px;padding:9px 12px;margin:6px 0 0;cursor:pointer;font:12.5px ui-monospace,SFMono-Regular,Menlo,monospace}
+.files small{color:var(--sub)}
 .sum{display:grid;grid-template-columns:repeat(auto-fill,minmax(140px,1fr));gap:8px;margin:4px 0 14px}
 .sum div{border:1px solid var(--line);border-radius:12px;padding:8px 10px;background:var(--field);font-size:13px}
 .sum b{display:flex;align-items:center;gap:6px;font-size:14px}
@@ -1050,6 +1163,7 @@ pre.box{white-space:pre-wrap;word-break:break-word;font:12.5px/1.5 ui-monospace,
 <label class="check"><input id="copyOnOpen" type="checkbox" checked> 열 때 복사하기</label></section>
 <section class="card"><h2>최신 핸드오프</h2>
 <div class="meta" id="latestMeta"></div>
+<details id="failBox" hidden><summary id="failSum"></summary><ul id="failList"></ul></details>
 <div class="btns"><button class="btn" id="load">새로 불러오기</button><button class="btn ghost" id="copy">복사</button></div>
 <textarea id="latest" readonly placeholder="불러오면 여기에 나와요. 끝에 웹 설정(체크포인트·분담 규칙)이 붙어 있어요."></textarea></section>
 </div>
@@ -1069,6 +1183,14 @@ pre.box{white-space:pre-wrap;word-break:break-word;font:12.5px/1.5 ui-monospace,
 <textarea id="block" placeholder="---&#10;source: gemini&#10;project: default&#10;base: (가져온 핸드오프의 updated, 없었으면 none)&#10;---&#10;## 상태&#10;..."></textarea>
 <label class="check"><input id="force" type="checkbox"> base 없이 저장(최신본을 확인하고 합쳤을 때만)</label>
 <div class="btns"><button class="btn" id="save">저장</button></div></section>
+<section class="card"><h2>파일 올리기</h2><p class="lead">ChatGPT·Gemini·Copilot·Grok이 만든 코드·문서를 files/에 저장해요. 핸드오프 '파일' 목록에 경로가 들어가서 다음 AI가 찾아 쓸 수 있어요. 글(텍스트) 파일만, 한 파일 50만 자까지.</p>
+<input type="file" id="upFile" multiple>
+<label class="f"><span>또는 내용 붙여넣기(폰에서 편해요)</span><textarea id="upText" style="min-height:110px" placeholder="AI가 준 코드를 붙여넣으세요. 첫 줄이 '# file: app.py'면 이름을 알아서 채워요."></textarea></label>
+<div class="grid2"><label class="f"><span>저장 이름(파일 하나일 때)</span><input id="upName" autocomplete="off" placeholder="예: app.py 또는 src/app.py"></label>
+<label class="f"><span>한 줄 설명(선택)</span><input id="upNote" maxlength="120" autocomplete="off" placeholder="예: 로그인 화면 코드"></label></div>
+<label class="check"><input id="upLink" type="checkbox" checked> 핸드오프 '파일' 목록에 넣기</label>
+<div class="btns"><button class="btn" id="upSave">파일 저장</button><button class="btn ghost" id="upList">올린 파일 보기</button></div>
+<div class="files" id="upFiles"></div></section>
 </div>
 
 <div data-page="hist" hidden>
@@ -1168,7 +1290,7 @@ $("saveKey").onclick = function () {
   load(true); showTab(location.hash.slice(1) || "home");
 };
 $("project").onchange = function () {
-  setProjName(); $("latest").value = ""; $("latestMeta").textContent = ""; latestUpdated = null;
+  setProjName(); $("latest").value = ""; $("latestMeta").textContent = ""; latestUpdated = null; setFails(""); $("upFiles").textContent = "";
   $("histList").textContent = ""; $("histMore").hidden = true; $("view").hidden = true; drafts = []; loaded.tasks = false;
   if (hasKey()) { load(true); var cur = location.hash.slice(1); if (cur === "tasks") loadTasks(); }
 };
@@ -1181,14 +1303,33 @@ async function getLatest() {
   if (!r.ok) throw new Error(r.status === 401 ? "키가 맞지 않아요." : "오류 " + r.status + ": " + t);
   return { text: t };
 }
+// 핸드오프 본문에서 한 섹션의 목록 줄("- ...")을 꺼낸다(웹 설정 부분은 빼고).
+function sectionItems(md, title) {
+  var out = [], on = false;
+  stripSettings(md).split(NL).forEach(function (line) {
+    var h = /^##\s+(.+?)\s*$/.exec(line);
+    if (h) { on = h[1] === title; return; }
+    if (on && line.trim()) out.push(line.replace(/^\s*[-*]\s+/, "").trim());
+  });
+  return out;
+}
+function setFails(md) {
+  var items = md ? sectionItems(md, "안 된 것") : [];
+  $("failBox").hidden = !items.length; $("failList").textContent = "";
+  $("failSum").textContent = "안 된 것 " + items.length + "개 (다시 하지 않게 AI에게 넘어가요)";
+  items.forEach(function (t) { $("failList").appendChild(el("li", null, t)); });
+  if (items.length) $("latestMeta").appendChild(el("span", "pill bad", "안 된 것 " + items.length));
+}
 function setLatest(x) {
   $("latest").value = x.text || "";
   var m = $("latestMeta"); m.textContent = "";
+  setFails(x.none ? "" : x.text);
   if (x.none) { latestUpdated = "none"; m.appendChild(el("span", "pill gray", "아직 저장된 핸드오프 없음")); return; }
   latestUpdated = updOf(x.text);
   var s = srcOf(x.text);
   var p = el("span", "pill"); p.textContent = fmt(latestUpdated); m.appendChild(p);
   if (s) { var q = el("span", "pill gray"); q.appendChild(dot(s)); q.appendChild(document.createTextNode(" " + name(s) + "가 저장")); q.style.display = "inline-flex"; q.style.alignItems = "center"; m.appendChild(q); }
+  setFails(x.text);
 }
 async function load(quiet) {
   if (needKey()) return;
@@ -1253,6 +1394,68 @@ $("save").onclick = async function () {
     msg("저장했어요. " + fmt(d.updated) + extra + NL + "불러오는 곳: " + (d.page || pageLink()), true);
   } else msg("저장 안 됨 (" + r.status + "): " + (d.error || ""), true);
 };
+
+// ---- 파일 올리기 ----
+var MAX_UP = 500000;
+// 첫 줄 주석 "file: app.py"(또는 "파일: ...")에서 이름을 읽는다.
+function nameFromText(t) { var m = /^\s*(?:#|\/\/|--|;|<!--|\/\*|\*)?\s*(?:file|파일|filename)\s*[:：]\s*([^\s*>]+)/i.exec(String(t || "").split(NL)[0] || ""); return m ? m[1] : ""; }
+$("upFile").onchange = function () { var f = $("upFile").files; if (f.length === 1 && !$("upName").value.trim()) $("upName").value = f[0].name; };
+$("upText").addEventListener("input", function () { if (!$("upName").value.trim()) { var n = nameFromText($("upText").value); if (n) $("upName").value = n; } });
+async function readText(file) {
+  if (file.size > MAX_UP * 4) throw new Error(file.name + ": 너무 커요(50만 자까지)");
+  var buf = await file.arrayBuffer();
+  var t;
+  try { t = new TextDecoder("utf-8", { fatal: true }).decode(buf); } catch (e) { throw new Error(file.name + ": 글(텍스트) 파일이 아니에요. 그림·zip은 올릴 수 없어요"); }
+  if (t.indexOf(String.fromCharCode(0)) >= 0) throw new Error(file.name + ": 글(텍스트) 파일이 아니에요");
+  if (t.length > MAX_UP) throw new Error(file.name + ": 너무 커요(50만 자까지)");
+  return t;
+}
+async function upload(nm, content, overwrite) {
+  var r = await fetch("/file", { method: "POST", headers: hdr(true), body: JSON.stringify({ project: proj(), name: nm, content: content, note: $("upNote").value.trim(), from: "web", link: $("upLink").checked, overwrite: !!overwrite }) });
+  var d = await r.json().catch(function () { return {}; });
+  if (r.status === 409 && !overwrite && /이미 있/.test(d.error || "")) {
+    if (confirm(nm + " 파일이 이미 있어요. 덮어쓸까요?")) return upload(nm, content, true);
+    return { skipped: true };
+  }
+  if (!r.ok) throw new Error(nm + ": " + (r.status === 401 ? "키가 맞지 않아요." : d.error || "오류 " + r.status));
+  return d;
+}
+$("upSave").onclick = async function () {
+  if (needKey()) return;
+  var files = [].slice.call($("upFile").files || []), text = $("upText").value, nm = $("upName").value.trim();
+  if (!files.length && !text.trim()) { msg("파일을 고르거나 내용을 붙여넣으세요."); return; }
+  if (text.trim() && !nm) { msg("붙여넣은 내용의 저장 이름을 적어 주세요(예: app.py)."); return; }
+  var jobs = files.map(function (f) { return { name: files.length === 1 && nm && !text.trim() ? nm : f.name, file: f }; });
+  if (text.trim()) jobs.push({ name: nm, text: text });
+  var done = [], fail = [];
+  msg("저장하는 중...", true);
+  for (var i = 0; i < jobs.length; i++) {
+    try {
+      var c = jobs[i].file ? await readText(jobs[i].file) : jobs[i].text;
+      var d = await upload(jobs[i].name, c, false);
+      if (!d.skipped) done.push(d);
+    } catch (e) { fail.push(e.message); }
+  }
+  if (done.length) { $("upFile").value = ""; $("upText").value = ""; $("upName").value = ""; await load(true); listFiles(true); }
+  var linked = done.filter(function (d) { return d.linked; }).length;
+  msg((done.length ? "저장했어요: " + done.map(function (d) { return d.rel; }).join(", ") + (linked ? NL + "핸드오프 '파일' 목록에 넣었어요. AI가 다음에 가져갈 때 보여요." : NL + "아직 이 프로젝트 핸드오프가 없어 목록에는 안 넣었어요.") : "") + (fail.length ? NL + "안 됨: " + fail.join(NL) : ""), true);
+};
+async function listFiles(quiet) {
+  if (needKey()) return;
+  var box = $("upFiles"); box.textContent = "";
+  try {
+    var d = await api("/items?prefix=" + encodeURIComponent("files/" + proj()));
+    var items = (d.items || []).filter(function (i) { return i.type === "file"; });
+    if (!items.length) { if (!quiet) msg("아직 올린 파일이 없어요."); return; }
+    items.forEach(function (it) {
+      var rel = it.path.replace(/^sync\//, "");
+      var b = el("button"); b.appendChild(el("span", null, rel)); b.appendChild(el("small", null, Math.max(1, Math.round((it.size || 0) / 1024)) + "KB · 경로 복사"));
+      b.onclick = function () { copyText(rel, "경로를 복사했어요: " + rel); };
+      box.appendChild(b);
+    });
+  } catch (e) { msg(e.message); }
+}
+$("upList").onclick = function () { listFiles(false); };
 
 // ---- 할 일 나누기 ----
 async function loadTasks() {
@@ -1530,7 +1733,7 @@ showTab(location.hash.slice(1) || "home");
 
 
 
-const VERSION = "1.6.0";
+const VERSION = "1.7.0";
 
 const jsonRes = (obj, status = 200) =>
   new Response(JSON.stringify(obj), { status, headers: { "content-type": "application/json; charset=utf-8" } });
@@ -1592,7 +1795,9 @@ const FIELD_SCHEMA = Object.fromEntries(
     k,
     k === "summary" || k === "context"
       ? { type: "string", description: t }
-      : k === "tasks"
+      : k === "failed"
+        ? { type: "array", items: { type: "string" }, description: "안 된 것: 해 봤지만 안 된 시도. 한 줄씩 '시도 → 안 된 이유'. 다음 AI가 같은 시도를 되풀이하지 않게 남긴다(아직 유효한 것은 지우지 않는다)" }
+        : k === "tasks"
         ? { type: "array", items: { type: "string" }, description: "분담(AI별 할 일). 한 줄씩 '[ ] gemini: 할 일', 끝나면 '[x] gemini: 할 일 → 결과'. 남의 몫은 그대로 둔다" }
         : { type: "array", items: { type: "string" }, description: t },
   ]),
@@ -1832,6 +2037,22 @@ async function handle(req, env) {
   if (req.method === "POST" && p === "/restore") {
     const r = await restoreVersion(gh, await req.json());
     return jsonRes({ ...r, page: pageUrl(url.origin, r.path.slice(`${ROOT}handoff/`.length, -3)) });
+  }
+
+  // 파일 올리기(웹 페이지 저장 탭, 확장의 코드 블록 저장): files/<project>/<name> + 핸드오프 `파일` 목록 한 줄(커밋 하나).
+  // {project, name, content, note, from, overwrite, link}. 이미 있으면 409(사용자가 확인하고 overwrite).
+  if (req.method === "POST" && p === "/file") {
+    const body = await req.json();
+    const r = await gh.saveFile({
+      project: body?.project,
+      name: body?.name,
+      content: body?.content,
+      note: body?.note,
+      by: SOURCES.includes(body?.from) ? body.from : "web",
+      overwrite: body?.overwrite === true,
+      link: body?.link !== false,
+    });
+    return jsonRes({ ...r, page: pageUrl(url.origin, body?.project) });
   }
 
   if (isRead && p === "/items") {

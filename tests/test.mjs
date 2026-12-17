@@ -24,6 +24,9 @@ import {
   withSettings,
   normalizeSettings,
   DEFAULT_SETTINGS,
+  filePathOf,
+  assertTextFile,
+  linkFile,
 } from "../shared/handoff.mjs";
 import { lineDiff, SHORTCUTS, PAGE_HTML, SW_JS, MANIFEST, fillTemplate, zipStore } from "../server/page.mjs";
 import { TEMPLATES } from "../server/templates.mjs";
@@ -257,6 +260,36 @@ const call = async (method, path, body, key = "k", raw = false) => {
   const ct = r.headers.get("content-type") || "";
   return { status: r.status, data: ct.includes("json") ? await r.json() : await r.text() };
 };
+
+await t("안 된 것 섹션: 만들기·읽기·다른 제목·합치기", () => {
+  const md = buildHandoff({ source: "gpt", project: "f", summary: "s", decisions: ["A 씀"], failed: ["pip install torch → 용량 초과"], next_steps: ["n"] });
+  assert.match(md, /## 결정\n- A 씀\n## 안 된 것\n- pip install torch → 용량 초과\n## 다음/);
+  assert.deepEqual(parseBlock(md).failed, ["pip install torch → 용량 초과"]);
+  for (const title of ["안된것", "실패한 것", "해 봤지만 안 된 것"])
+    assert.deepEqual(parseBlock(`---\nsource: gemini\nbase: none\n---\n## 상태\nx\n## ${title}\n- B → 안 됨`).failed, ["B → 안 됨"], title);
+  for (const title of ["버린 것", "DISCARDED", "Failed approaches"])
+    assert.deepEqual(parseBlock(`---\nsource: grok\nbase: none\n---\n## 상태\nx\n## ${title}\n- C → 느림`).failed, ["C → 느림"], title);
+  assert.match(buildHandoff({ source: "grok", summary: "s", discarded: ["D → 안 됨"] }), /## 안 된 것\n- D → 안 됨/, "discarded 필드도 같은 칸");
+  const base = { failed: ["a → x"] };
+  const m = mergeBodies(base, { failed: ["a → x", "b → y"] }, { failed: ["a → x", "c → z"] });
+  assert.deepEqual(m.failed, ["a → x", "b → y", "c → z"], "양쪽에서 더한 실패 기록이 다 남는다");
+});
+
+await t("파일 저장: 경로·내용 검사·목록 줄", () => {
+  assert.deepEqual(filePathOf("p", "src/app.py"), { path: "sync/files/p/src/app.py", rel: "files/p/src/app.py" });
+  assert.equal(filePathOf("p", "sync/files/p/a.txt").rel, "files/p/a.txt", "자기 프로젝트 경로는 받아 준다");
+  for (const bad of ["files/other/a.txt", "", "../x", "a/../../b", "x".repeat(121)])
+    assert.throws(() => filePathOf("p", bad), (e) => e.status === 400, JSON.stringify(bad));
+  assert.throws(() => assertTextFile(""), (e) => e.status === 400);
+  assert.throws(() => assertTextFile("a".repeat(500001)), (e) => e.status === 413);
+  assert.throws(() => assertTextFile("PK\u0003\u0004\u0000\u0000"), (e) => e.status === 415);
+  assertTextFile("print('안녕')\n");
+  const l1 = linkFile([], "files/p/a.py", "첫 버전");
+  assert.deepEqual(l1, ["files/p/a.py: 첫 버전"]);
+  assert.deepEqual(linkFile(["files/p/a.py: 옛 설명", "README.md: 설명"], "files/p/a.py", "새 설명"), ["files/p/a.py: 새 설명", "README.md: 설명"]);
+  assert.equal(linkFile(l1, "files/p/a.py", "첫 버전"), l1, "같으면 그대로(커밋 안 함)");
+  assert.deepEqual(linkFile([], "files/p/b.txt", ""), ["files/p/b.txt: 올린 파일"]);
+});
 
 // 원본(worker.js)과 대시보드용 묶음(worker.bundle.js)을 똑같이 시험한다.
 for (const [label, impl] of [["원본", workerSrc], ["묶음", workerBundle]]) {
@@ -526,6 +559,59 @@ for (const [label, impl] of [["원본", workerSrc], ["묶음", workerBundle]]) {
     assert.equal((await call("POST", "/task", { project: "bd", op: "set", key: "없음", status: "done" })).status, 404);
   });
 
+  await t(`Worker(${label}): 파일 올리기(/file)는 파일과 핸드오프 목록을 커밋 하나로`, async () => {
+    // 핸드오프가 없으면 파일만
+    const solo = await call("POST", "/file", { project: "fx", name: "a.py", content: "print(1)\n" });
+    assert.equal(solo.status, 200, JSON.stringify(solo.data));
+    assert.equal(solo.data.linked, false);
+    assert.equal(solo.data.rel, "files/fx/a.py");
+    assert.equal(solo.data.page, `${W}/?project=fx`);
+    assert.equal(files.get("sync/files/fx/a.py").content, "print(1)\n");
+    // 핸드오프가 있으면 `파일` 목록에도 넣는다(한 커밋, 이력 로그 포함)
+    const h = await call("POST", "/handoff", { source: "gpt", project: "fx", summary: "파일 시험", files: ["README.md: 설명"], base_updated: "none" });
+    assert.equal(h.status, 200);
+    const n = commits.length;
+    const r = await call("POST", "/file", { project: "fx", name: "src/b.rs", content: "fn main() {}\n", note: "진입점", from: "gemini" });
+    assert.equal(r.status, 200, JSON.stringify(r.data));
+    assert.equal(r.data.linked, true);
+    assert.equal(commits.length, n + 1);
+    assert.equal(commits[n].paths.length, 3, "파일 + 최신본 + 이력");
+    const latest = (await call("GET", "/latest?project=fx&format=md&raw=1")).data;
+    assert.match(latest, /## 파일\n- README\.md: 설명\n- files\/fx\/src\/b\.rs: 진입점/);
+    assert.match(latest, /^source: web$/m);
+    // 예전 base로 저장해도 3방향 합치기로 파일 줄이 남는다
+    const old = await call("POST", "/handoff", { source: "gpt", project: "fx", summary: "이어서", files: ["README.md: 설명"], base_updated: h.data.updated });
+    assert.equal(old.status, 200, JSON.stringify(old.data));
+    assert.match((await call("GET", "/latest?project=fx&format=md&raw=1")).data, /files\/fx\/src\/b\.rs: 진입점/);
+    // 같은 이름은 409, overwrite면 덮어쓰기(목록 줄은 하나)
+    assert.equal((await call("POST", "/file", { project: "fx", name: "src/b.rs", content: "x\n" })).status, 409);
+    const ow = await call("POST", "/file", { project: "fx", name: "src/b.rs", content: "fn main() { 2 }\n", note: "진입점 2", overwrite: true });
+    assert.equal(ow.status, 200, JSON.stringify(ow.data));
+    assert.equal(files.get("sync/files/fx/src/b.rs").content, "fn main() { 2 }\n");
+    assert.equal((await call("GET", "/latest?project=fx&format=md&raw=1")).data.match(/files\/fx\/src\/b\.rs/g).length, 1);
+    // 막는 것들
+    assert.equal((await call("POST", "/file", { project: "fx", name: "k.txt", content: "ghp_" + "a".repeat(36) })).status, 422);
+    assert.equal((await call("POST", "/file", { project: "fx", name: "k.txt", content: "ok", note: "ghp_" + "b".repeat(36) })).status, 422);
+    assert.equal((await call("POST", "/file", { project: "fx", name: "bin", content: "\u0000\u0001" })).status, 415);
+    assert.equal((await call("POST", "/file", { project: "fx", name: "big.txt", content: "a".repeat(500001) })).status, 413);
+    assert.equal((await call("POST", "/file", { project: "fx", name: "files/other/x.txt", content: "x" })).status, 400);
+    assert.equal((await call("POST", "/file", { project: "fx", name: "../x", content: "x" })).status, 400);
+    assert.equal((await call("POST", "/file", { project: "fx", name: "r.txt", content: "x" }, "r")).status, 403);
+    assert.ok(!files.has("sync/files/fx/k.txt") && !files.has("sync/files/fx/r.txt"));
+  });
+
+  await t(`Worker(${label}): 커넥터 sync_push에 안 된 것(failed)`, async () => {
+    const rpc = (method, params) => fetch(W + "/mcp/m", { method: "POST", body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }) }).then((r) => r.json());
+    const tools = await rpc("tools/list", {});
+    const push = tools.result.tools.find((x) => x.name === "sync_push");
+    assert.equal(push.inputSchema.properties.failed.type, "array");
+    assert.match(push.inputSchema.properties.failed.description, /시도/);
+    const u = parseUpdated((await rpc("tools/call", { name: "sync_pull", arguments: { project: "fx" } })).result.content[0].text);
+    const r = await rpc("tools/call", { name: "sync_push", arguments: { project: "fx", base_updated: u, summary: "s", failed: ["wasm 빌드 → 메모리 부족"] } });
+    assert.match(r.result.content[0].text, /^OK/);
+    assert.match((await call("GET", "/latest?project=fx&format=md&raw=1")).data, /## 안 된 것\n- wasm 빌드 → 메모리 부족/);
+  });
+
   await t(`Worker(${label}): 지침 만들기 원본(키 없음)`, async () => {
     const r = await call("GET", "/templates", null, "r");
     assert.equal(r.status, 200);
@@ -779,7 +865,7 @@ await t("AI 지침: 체크포인트 줄", () => {
     assert.match(txt, /길어진 신호/, f);
   }
   const gpt = readFileSync(new URL("../gpt/paste-instructions.md", import.meta.url), "utf8");
-  assert.ok([...gpt].length < 1500, "ChatGPT 맞춤 설정 칸(1,500자)에 들어간다");
+  assert.ok([...gpt].length <= 1400, `ChatGPT 지침은 1,400자 이하(맞춤 설정 칸 1,500자에 여유): ${[...gpt].length}자`);
 });
 
 await t("확장: 화면 글에서 넘기기 블록 찾기", () => {
@@ -818,7 +904,7 @@ await t("확장: Worker와 주고받기(가져오기·저장·충돌)", async ()
   assert.equal(ext.normalizeUrl("ai-sync.me.workers.dev/x"), "https://ai-sync.me.workers.dev");
   assert.throws(() => ext.normalizeUrl("http://ai-sync.me.workers.dev"), /https/);
   const s = { url: W, key: "k", project: "extp" };
-  assert.deepEqual(await ext.checkHealth(s), { ok: true, version: "1.6.0" });
+  assert.deepEqual(await ext.checkHealth(s), { ok: true, version: "1.7.0" });
   const none = await ext.fetchLatest(s);
   assert.equal(none.none, true);
   assert.match(ext.insertTextFor(none), /base: none/);
@@ -842,6 +928,38 @@ await t("확장: Worker와 주고받기(가져오기·저장·충돌)", async ()
   assert.equal((await ext.fetchLatest({ ...s, url: "https://nowhere.test" })).code, "network");
 });
 
+await t("확장: 코드 블록 파일 저장", async () => {
+  const s = { url: W, key: "k", project: "extf" };
+  const r = await ext.saveFile(s, { name: "main.py", content: "print(1)\n", note: "시작", from: "gpt" });
+  assert.equal(r.ok, true, JSON.stringify(r));
+  assert.equal(r.rel, "files/extf/main.py");
+  assert.equal(r.page, `${W}/?project=extf`);
+  assert.equal((await ext.saveFile(s, { name: "main.py", content: "x" })).code, "exists");
+  assert.equal((await ext.saveFile(s, { name: "main.py", content: "print(2)\n", overwrite: true })).ok, true);
+  assert.equal((await ext.saveFile({ ...s, key: "r" }, { name: "z.py", content: "x" })).code, "readonly");
+  assert.equal((await ext.saveFile(s, { name: "z.py", content: "ghp_" + "a".repeat(36) })).code, "secret");
+  assert.equal((await ext.saveFile(s, { name: "z.py", content: "   " })).code, "format");
+  assert.equal((await ext.saveFile(s, { name: "z.py", content: "a".repeat(500001) })).code, "toobig");
+  const B = AiSyncBlock;
+  assert.equal(B.langOf("hljs language-python"), "python");
+  assert.equal(B.langOf("lang-rust"), "rust");
+  assert.equal(B.guessFileName("# file: tools/run.py\nprint(1)", "python"), "tools/run.py");
+  assert.equal(B.guessFileName("// 파일: src/app.js\nx()", ""), "src/app.js");
+  assert.equal(B.guessFileName("<!-- index.html -->\n<p>", "html"), "index.html");
+  assert.equal(B.guessFileName("fn main(){}", "rust", 2), "code-2.rs");
+  assert.equal(B.guessFileName("#!/usr/bin/env python3\nx", ""), "code-1.py");
+  assert.equal(B.guessFileName('{"a":1}', ""), "code-1.json");
+  assert.equal(B.guessFileName("그냥 글", ""), "code-1.txt");
+  assert.equal(B.guessFileName("# file: ../../etc/passwd\n", "sh"), "code-1.sh", "위로 가는 경로는 안 받음");
+  assert.ok(B.okName("src/한글 파일.md") && !B.okName("a//b") && !B.okName("../x") && !B.okName(""));
+  assert.equal(B.sourceOfSite("chatgpt"), "gpt");
+  assert.equal(B.sourceOfSite("grok-x"), "grok");
+  assert.equal(B.sourceOfSite("generic"), "web");
+  const content = readFileSync(new URL("content.js", extDir), "utf8");
+  assert.match(content, /id="fil"/, "파일 저장 버튼");
+  assert.ok(!/\.click\(\)|requestSubmit|dispatchEvent\(new KeyboardEvent\("keydown", \{[^}]*Enter/.test(content), "보내기를 누르지 않는다");
+});
+
 
 await t("지침 만들기: 주소·체크포인트 채우기, 키 없음, 길이", () => {
   const origin = "https://ai-sync.me.workers.dev";
@@ -858,7 +976,10 @@ await t("지침 만들기: 주소·체크포인트 채우기, 키 없음, 길이
   assert.match(fillTemplate(TEMPLATES.find((x) => x.id === "chatgpt"), origin, "").text, new RegExp(`^ai-sync 주소: ${origin}$`, "m"));
   const ga = fillTemplate(TEMPLATES.find((x) => x.id === "gpt-actions"), origin, "끔");
   assert.match(ga.extra, new RegExp(`servers:\n  - url: ${origin}\n`));
-  assert.equal(TEMPLATES.find((x) => x.id === "chatgpt").limit, 1500);
+  assert.equal(TEMPLATES.find((x) => x.id === "chatgpt").limit, 1400);
+  const longOrigin = "https://ai-sync.a-very-long-cloudflare-account-name.workers.dev";
+  const gf = fillTemplate(TEMPLATES.find((x) => x.id === "chatgpt"), longOrigin, "한도근처").text;
+  assert.ok([...gf].length <= 1400, `긴 주소를 넣어도 ChatGPT 지침 1,400자 이하: ${[...gf].length}자`);
 });
 
 await t("지침 만들기: 스킬 zip", () => {
@@ -876,6 +997,7 @@ await t("지침 만들기: 스킬 zip", () => {
 });
 
 await t("웹 페이지: 탭과 분담·설정·지침 화면", () => {
+  for (const id of ['id="upFile"', 'id="upText"', 'id="upName"', 'id="upNote"', 'id="upLink"', 'id="upSave"', 'id="failBox"']) assert.ok(PAGE_HTML.includes(id), id);
   for (const id of ['data-tab="tasks"', 'data-tab="settings"', 'data-tab="guide"', 'id="taskList"', 'id="adds"', 'id="cps"', 'id="roles"', 'id="guideSeg"']) assert.ok(PAGE_HTML.includes(id), id);
   assert.ok(!/<script src=|<link rel="stylesheet"|https:\/\/cdn/.test(PAGE_HTML), "외부 파일 없음");
   assert.ok(PAGE_HTML.includes('owner: "claude", text: ""'), "처음엔 Claude 한 칸");

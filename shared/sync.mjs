@@ -44,7 +44,7 @@ const HELP = `사용법: node sync.mjs <명령> [옵션]
   put <path> [--from FILE] [--overwrite] [--message M]
                                        파일 저장(기본은 새 파일만). 내용은 FILE 또는 표준입력
   whoami                               쓰는 연결 방식 확인
-JSON 필드: summary(필수), decisions[], next_steps[], tasks[](분담 "[ ] gemini: 할 일"), open_questions[], files[], prefs[], refs[], context`;
+JSON 필드: summary(필수), decisions[], failed[](안 된 것 "시도 → 이유"), next_steps[], tasks[](분담 "[ ] gemini: 할 일"), open_questions[], files[], prefs[], refs[], context`;
 
 // ---------- 인자/설정 ----------
 function parseArgs(argv) {

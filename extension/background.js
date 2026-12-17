@@ -1,6 +1,6 @@
 // ai-sync 확장: 서비스 워커. Worker 주소와 키를 가진 유일한 곳이다(chrome.storage.local, 동기화 안 함, 기록 안 함).
 // 화면 스크립트(content.js)는 여기에 "최신본 줘", "이 블록 저장해"만 요청한다.
-import { fetchLatest, saveBlock, insertTextFor, mergeTextFor } from "./api.js";
+import { fetchLatest, saveBlock, saveFile, insertTextFor, mergeTextFor } from "./api.js";
 import "./guard.js"; // globalThis.AiSyncGuard (자동 핸드오프 설정·판단)
 
 const G = globalThis.AiSyncGuard;
@@ -72,6 +72,12 @@ async function handle(msg, sender) {
       if (!sender.tab) return { ok: false, message: "화면에서만 저장할 수 있어요." };
       const s = await settings();
       return saveBlock(s, msg.text, { force: msg.force === true });
+    }
+    case "saveFile": {
+      // 코드 블록 저장. 사용자가 화면에서 이름을 보고 "저장"(이미 있으면 "덮어쓰기")을 눌렀을 때만 온다.
+      if (!sender.tab) return { ok: false, message: "화면에서만 저장할 수 있어요." };
+      const s = await settings();
+      return saveFile(s, { name: String(msg.name || ""), content: msg.content, note: String(msg.note || ""), from: msg.from, overwrite: msg.overwrite === true });
     }
     case "openOptions":
       await chrome.runtime.openOptionsPage();

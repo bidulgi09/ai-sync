@@ -19,12 +19,23 @@ import {
   parseBlock,
   parseLogName,
   mergeBodies,
+  aliasFields,
   keepOthersTasks,
   normalizeSettings,
   SETTINGS_PATH,
+  MAX_FILE,
+  MAX_NOTE,
+  AI_NAMES,
+  filePathOf,
+  assertTextFile,
+  linkFile,
 } from "./handoff.mjs";
 
-const MAX_FILE = 500_000;
+// 새 저장의 시각. 지금 최신본과 같은 ms면 1ms 뒤로(같으면 "그 사이 저장"을 못 알아채 합치기를 건너뛴다).
+function dateAfter(currentMd) {
+  const prev = currentMd ? Date.parse(parseUpdated(currentMd)) : NaN;
+  return new Date(Number.isNaN(prev) ? Date.now() : Math.max(Date.now(), prev + 1));
+}
 const RETRIES = 3;
 
 function toB64(str) {
@@ -94,10 +105,14 @@ export function createGithub({ token, repo, branch = "main", userAgent = "ai-syn
     const d = await graphql(HEAD, { owner, name, ref: `refs/heads/${branch}` });
     const head = d.repository?.ref?.target?.oid;
     if (!head) throw new SyncError(502, `브랜치 ${branch}가 없습니다. 레포를 README와 함께 만들어 두세요`);
+    return { head, ...(await blobAt(head, path)) };
+  }
+  // 그 커밋(head) 기준으로 path 파일 하나를 읽는다. 없으면 exists:false.
+  async function blobAt(head, path) {
     const b = await graphql(BLOB, { owner, name, expr: `${head}:${path}` });
     const f = b.repository?.object;
     if (f && (f.isBinary || f.isTruncated)) throw new SyncError(400, "텍스트로 읽을 수 없는 파일입니다");
-    return { head, exists: !!f, text: f ? f.text ?? "" : null };
+    return { exists: !!f, text: f ? f.text ?? "" : null };
   }
 
   async function commit(files, headline, head) {
@@ -146,6 +161,7 @@ export function createGithub({ token, repo, branch = "main", userAgent = "ai-syn
     // guard: 다른 AI의 안 끝난 할 일(분담)이 빠져 있으면 되살린다.
     // message: 커밋 제목을 바꿀 때(이전 버전 되돌리기).
     async saveHandoff(body, { chain = false, message, merge = true, guard = true } = {}) {
+      body = aliasFields(body);
       const project = sanitizeProject(body.project);
       const path = handoffPath(project);
       for (let i = 0; i < RETRIES; i++) {
@@ -162,7 +178,7 @@ export function createGithub({ token, repo, branch = "main", userAgent = "ai-syn
         }
         let kept = 0;
         if (guard && snap.text) ({ body: next, kept } = keepOthersTasks(parseBlock(snap.text), next));
-        const date = new Date(); // 최신본의 updated와 이력 파일 이름의 시각을 같게(이전 버전 목록에서 "지금 최신" 표시)
+        const date = dateAfter(snap.text); // 최신본의 updated와 이력 파일 이름의 시각을 같게(이전 버전 목록에서 "지금 최신" 표시)
         const md = buildHandoff(next, date);
         try {
           const c = await commit(
@@ -200,7 +216,7 @@ export function createGithub({ token, repo, branch = "main", userAgent = "ai-syn
         const snap = await snapshot(path);
         const cur = snap.text ? parseBlock(snap.text) : { summary: "웹 페이지에서 분담 시작" };
         const next = { ...change(cur), source: "web", project: p, base_updated: snap.text ? parseUpdated(snap.text) : undefined };
-        const date = new Date();
+        const date = dateAfter(snap.text);
         const md = buildHandoff(next, date);
         try {
           const c = await commit({ [path]: md, [logPath(p, "web", date)]: md }, message || `sync: web edit (${p})`, snap.head);
@@ -228,7 +244,7 @@ export function createGithub({ token, repo, branch = "main", userAgent = "ai-syn
     // 파일 저장. 이미 있으면 overwrite가 true일 때만.
     async putFile(rawPath, content, { overwrite = false, message } = {}) {
       if (typeof content !== "string") throw new SyncError(400, "content가 필요합니다");
-      if (content.length > MAX_FILE) throw new SyncError(413, "내용이 너무 큽니다 (500KB 제한)");
+      if (content.length > MAX_FILE) throw new SyncError(413, "내용이 너무 큽니다 (50만 자 제한)");
       const path = normalizePath(rawPath);
       if (path.startsWith(ROOT + "handoff/") || path.startsWith(ROOT + "log/")) {
         throw new SyncError(400, "handoff/와 log/는 핸드오프 저장으로만 씁니다");
@@ -248,6 +264,50 @@ export function createGithub({ token, repo, branch = "main", userAgent = "ai-syn
         message || `sync: file ${path}`,
       );
       return { ok: true, path, commit: c.oid, created };
+    },
+    // 웹 페이지 올리기·확장의 코드 블록 저장: files/<project>/<name>에 쓰고, 그 프로젝트 핸드오프가 있으면
+    // `파일` 목록에 "files/<project>/<name>: 설명"을 넣는다(파일 + 최신본 + 이력 = 커밋 하나).
+    // 핸드오프는 source web으로 저장한다. 그 전 최신본을 base로 들고 있던 AI가 저장하면 서버가 3방향으로 합쳐서 이 줄이 남는다.
+    // by: 누가 올렸는지(web 또는 대화가 있던 AI). 설명이 없을 때 기본 설명에만 쓴다.
+    async saveFile({ project, name, content, note, by = "web", overwrite = false, link = true } = {}) {
+      assertTextFile(content);
+      const { path, rel } = filePathOf(project, name);
+      const p = sanitizeProject(project);
+      const desc = String(note ?? "").replace(/\s+/g, " ").trim().slice(0, MAX_NOTE) || (by === "web" ? "웹에서 올림" : `${AI_NAMES[by] || by} 대화에서 저장`);
+      assertNoSecret(content);
+      assertNoSecret(desc);
+      const hp = handoffPath(p);
+      for (let i = 0; i < RETRIES; i++) {
+        const snap = await snapshot(path);
+        if (snap.exists && !overwrite) {
+          throw new SyncError(409, "같은 이름의 파일이 이미 있습니다. 덮어쓸지 확인한 뒤 overwrite로 다시 보내세요");
+        }
+        const out = { [path]: content };
+        let linked = false;
+        let updated = null;
+        if (link) {
+          const h = await blobAt(snap.head, hp);
+          if (h.exists) {
+            const cur = parseBlock(h.text);
+            const files = linkFile(cur.files || [], rel, desc);
+            linked = true;
+            if (files !== cur.files) {
+              const date = dateAfter(h.text);
+              const md = buildHandoff({ ...cur, files, source: "web", project: p, base_updated: parseUpdated(h.text) }, date);
+              out[hp] = md;
+              out[logPath(p, "web", date)] = md;
+              updated = parseUpdated(md);
+            } else updated = parseUpdated(h.text);
+          }
+        }
+        try {
+          const c = await commit(out, `sync: file ${rel}${out[hp] ? " (+핸드오프 파일 목록)" : ""}`, snap.head);
+          return { ok: true, path, rel, commit: c.oid, created: !snap.exists, linked, updated, note: desc };
+        } catch (e) {
+          if (!e.stale) throw e;
+        }
+      }
+      throw new SyncError(409, "저장소가 계속 바뀌는 중입니다. 잠시 뒤 다시 시도하세요");
     },
     async listUnder(prefix) {
       const rel = stripPath(prefix || "");
