@@ -29,6 +29,9 @@ import {
   filePathOf,
   assertTextFile,
   linkFile,
+  checkImage,
+  imageMimeOf,
+  fmtSize,
 } from "./handoff.mjs";
 
 // 새 저장의 시각. 지금 최신본과 같은 ms면 1ms 뒤로(같으면 "그 사이 저장"을 못 알아채 합치기를 건너뛴다).
@@ -45,9 +48,23 @@ function toB64(str) {
   return btoa(bin);
 }
 
-function fromB64(b64) {
-  const bin = atob(b64.replace(/\n/g, ""));
-  return new TextDecoder().decode(Uint8Array.from(bin, (c) => c.charCodeAt(0)));
+function bytesOfB64(b64) {
+  const bin = atob(String(b64 || "").replace(/\n/g, ""));
+  return Uint8Array.from(bin, (c) => c.charCodeAt(0));
+}
+// 글로 읽는다. UTF-8이 아니면(그림·zip 등) null.
+function textOf(bytes) {
+  try {
+    const t = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+    return t.includes("\u0000") ? null : t;
+  } catch {
+    return null;
+  }
+}
+export function bytesToB64(bytes) {
+  let bin = "";
+  for (let i = 0; i < bytes.length; i += 0x8000) bin += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+  return btoa(bin);
 }
 
 // Commit.file(path)는 파일이 없으면 null 대신 "Could not resolve file for path" 오류를 낸다(첫 저장에서 실패).
@@ -75,10 +92,19 @@ export function createGithub({ token, repo, branch = "main", userAgent = "ai-syn
 
   async function rest(path) {
     const res = await doFetch(contentsUrl(path), { headers });
+    return restResult(res, true);
+  }
+  // 1MB가 넘는 파일은 contents API가 내용을 주지 않아서(encoding: none) raw 형식으로 따로 받는다.
+  async function restRaw(path) {
+    const res = await doFetch(contentsUrl(path), { headers: { ...headers, accept: "application/vnd.github.raw+json" } });
+    const r = await restResult(res, false);
+    return r && new Uint8Array(r);
+  }
+  async function restResult(res, json) {
     if (res.status === 404) return null;
     if (res.status === 401 || res.status === 403) throw new SyncError(502, `GitHub 권한 오류 ${res.status}(토큰·레포 확인)`);
     if (!res.ok) throw new SyncError(502, `GitHub 오류 ${res.status}`);
-    return res.json();
+    return json ? res.json() : res.arrayBuffer();
   }
 
   async function graphql(query, variables) {
@@ -101,17 +127,21 @@ export function createGithub({ token, repo, branch = "main", userAgent = "ai-syn
 
   // 브랜치 머리와 path 파일을 한 번에 읽는다(같은 커밋 기준이라 서로 어긋나지 않는다).
   // 브랜치 머리 oid를 먼저 읽고, 그 커밋 기준으로 path 파일을 읽는다(같은 커밋이라 서로 어긋나지 않는다).
-  async function snapshot(path) {
+  // any: 있는지만 보면 될 때(파일 저장). 그림 같은 바이너리 파일이어도 오류 없이 exists만 준다.
+  async function snapshot(path, { any = false } = {}) {
     const d = await graphql(HEAD, { owner, name, ref: `refs/heads/${branch}` });
     const head = d.repository?.ref?.target?.oid;
     if (!head) throw new SyncError(502, `브랜치 ${branch}가 없습니다. 레포를 README와 함께 만들어 두세요`);
-    return { head, ...(await blobAt(head, path)) };
+    return { head, ...(await blobAt(head, path, { any })) };
   }
   // 그 커밋(head) 기준으로 path 파일 하나를 읽는다. 없으면 exists:false.
-  async function blobAt(head, path) {
+  async function blobAt(head, path, { any = false } = {}) {
     const b = await graphql(BLOB, { owner, name, expr: `${head}:${path}` });
     const f = b.repository?.object;
-    if (f && (f.isBinary || f.isTruncated)) throw new SyncError(400, "텍스트로 읽을 수 없는 파일입니다");
+    if (f && (f.isBinary || f.isTruncated)) {
+      if (any) return { exists: true, text: null, binary: true };
+      throw new SyncError(400, "텍스트로 읽을 수 없는 파일입니다");
+    }
     return { exists: !!f, text: f ? f.text ?? "" : null };
   }
 
@@ -121,7 +151,8 @@ export function createGithub({ token, repo, branch = "main", userAgent = "ai-syn
         branch: { repositoryNameWithOwner: repo, branchName: branch },
         message: { headline },
         expectedHeadOid: head,
-        fileChanges: { additions: Object.entries(files).map(([path, c]) => ({ path, contents: toB64(c) })) },
+        // 값이 글이면 UTF-8로, {b64}면(그림) 그 바이트 그대로 저장한다.
+        fileChanges: { additions: Object.entries(files).map(([path, c]) => ({ path, contents: typeof c === "string" ? toB64(c) : c.b64 })) },
       },
     });
     return d.createCommitOnBranch.commit;
@@ -130,7 +161,7 @@ export function createGithub({ token, repo, branch = "main", userAgent = "ai-syn
   // snapshot → check → commit. 브랜치가 그 사이 움직였으면 다시 시도.
   async function guardedCommit(path, check, files, headline) {
     for (let i = 0; i < RETRIES; i++) {
-      const snap = await snapshot(path);
+      const snap = await snapshot(path, { any: true });
       check(snap);
       try {
         return await commit(files, headline, snap.head);
@@ -143,11 +174,22 @@ export function createGithub({ token, repo, branch = "main", userAgent = "ai-syn
 
   return {
     name: "github",
+    // 글 파일: {path, content}. 그림·zip 같은 바이너리: {path, content: null, binary: true, mime, size} (내용은 readBytes로).
     async read(path) {
       const data = await rest(path);
       if (!data) return null;
       if (Array.isArray(data)) throw new SyncError(400, "디렉터리입니다. 목록 기능을 쓰세요");
-      return { path: data.path, content: fromB64(data.content || "") };
+      const mime = imageMimeOf(data.path);
+      const binary = (mime) => ({ path: data.path, content: null, binary: true, mime: mime || "application/octet-stream", size: data.size });
+      if (mime) return binary(mime);
+      const bytes = data.encoding === "none" || (!data.content && data.size > 0) ? await restRaw(data.path) : bytesOfB64(data.content);
+      const text = textOf(bytes || new Uint8Array());
+      return text == null ? binary(null) : { path: data.path, content: text };
+    },
+    // 파일 바이트 그대로(그림 보기용). 없으면 null.
+    async readBytes(path) {
+      const bytes = await restRaw(path);
+      return bytes ? { path, bytes, size: bytes.length } : null;
     },
     async list(dir) {
       const data = await rest(dir);
@@ -177,7 +219,8 @@ export function createGithub({ token, repo, branch = "main", userAgent = "ai-syn
           merged = true;
         }
         let kept = 0;
-        if (guard && snap.text) ({ body: next, kept } = keepOthersTasks(parseBlock(snap.text), next));
+        let replaced = 0;
+        if (guard && snap.text) ({ body: next, kept, replaced } = keepOthersTasks(parseBlock(snap.text), next));
         const date = dateAfter(snap.text); // 최신본의 updated와 이력 파일 이름의 시각을 같게(이전 버전 목록에서 "지금 최신" 표시)
         const md = buildHandoff(next, date);
         try {
@@ -186,7 +229,7 @@ export function createGithub({ token, repo, branch = "main", userAgent = "ai-syn
             (message || `sync: ${next.source} handoff (${project})`) + (merged ? " (자동 합침)" : ""),
             snap.head,
           );
-          return { ok: true, path, commit: c.oid, updated: parseUpdated(md), merged, kept };
+          return { ok: true, path, commit: c.oid, updated: parseUpdated(md), merged, kept, replaced };
         } catch (e) {
           if (!e.stale) throw e;
         }
@@ -244,6 +287,7 @@ export function createGithub({ token, repo, branch = "main", userAgent = "ai-syn
     // 파일 저장. 이미 있으면 overwrite가 true일 때만.
     async putFile(rawPath, content, { overwrite = false, message } = {}) {
       if (typeof content !== "string") throw new SyncError(400, "content가 필요합니다");
+      if (imageMimeOf(rawPath)) throw new SyncError(415, "그림 파일(.png 등)은 글로 쓸 수 없어요. 사용자가 웹 페이지 저장 탭에서 올립니다");
       if (content.length > MAX_FILE) throw new SyncError(413, "내용이 너무 큽니다 (50만 자 제한)");
       const path = normalizePath(rawPath);
       if (path.startsWith(ROOT + "handoff/") || path.startsWith(ROOT + "log/")) {
@@ -269,20 +313,33 @@ export function createGithub({ token, repo, branch = "main", userAgent = "ai-syn
     // `파일` 목록에 "files/<project>/<name>: 설명"을 넣는다(파일 + 최신본 + 이력 = 커밋 하나).
     // 핸드오프는 source web으로 저장한다. 그 전 최신본을 base로 들고 있던 AI가 저장하면 서버가 3방향으로 합쳐서 이 줄이 남는다.
     // by: 누가 올렸는지(web 또는 대화가 있던 AI). 설명이 없을 때 기본 설명에만 쓴다.
-    async saveFile({ project, name, content, note, by = "web", overwrite = false, link = true } = {}) {
-      assertTextFile(content);
+    // encoding "base64"면 그림(png·jpg·webp·gif, 5MB까지). 바이트 그대로 커밋하고 비밀 검사는 설명에만 한다.
+    async saveFile({ project, name, content, note, by = "web", overwrite = false, link = true, encoding } = {}) {
       const { path, rel } = filePathOf(project, name);
+      let data = content;
+      let img = null;
+      if (encoding === "base64") {
+        img = checkImage(path, content);
+        data = { b64: img.b64 };
+      } else {
+        if (encoding != null && encoding !== "utf-8" && encoding !== "text") throw new SyncError(400, "encoding은 base64(그림) 또는 비워 두기(글)");
+        assertTextFile(content);
+        if (imageMimeOf(path)) throw new SyncError(415, "그림 이름(.png 등)에는 그림 파일을 올려요. 글이면 이름을 바꾸세요");
+        assertNoSecret(content);
+      }
       const p = sanitizeProject(project);
-      const desc = String(note ?? "").replace(/\s+/g, " ").trim().slice(0, MAX_NOTE) || (by === "web" ? "웹에서 올림" : `${AI_NAMES[by] || by} 대화에서 저장`);
-      assertNoSecret(content);
+      const kind = img ? `그림 ${img.mime.split("/")[1].toUpperCase()} ${fmtSize(img.size)}` : "";
+      const desc =
+        String(note ?? "").replace(/\s+/g, " ").trim().slice(0, MAX_NOTE) ||
+        (img ? `${by === "web" ? "웹에서 올린" : `${AI_NAMES[by] || by} 대화의`} ${kind}` : by === "web" ? "웹에서 올림" : `${AI_NAMES[by] || by} 대화에서 저장`);
       assertNoSecret(desc);
       const hp = handoffPath(p);
       for (let i = 0; i < RETRIES; i++) {
-        const snap = await snapshot(path);
+        const snap = await snapshot(path, { any: true });
         if (snap.exists && !overwrite) {
           throw new SyncError(409, "같은 이름의 파일이 이미 있습니다. 덮어쓸지 확인한 뒤 overwrite로 다시 보내세요");
         }
-        const out = { [path]: content };
+        const out = { [path]: data };
         let linked = false;
         let updated = null;
         if (link) {
@@ -302,7 +359,7 @@ export function createGithub({ token, repo, branch = "main", userAgent = "ai-syn
         }
         try {
           const c = await commit(out, `sync: file ${rel}${out[hp] ? " (+핸드오프 파일 목록)" : ""}`, snap.head);
-          return { ok: true, path, rel, commit: c.oid, created: !snap.exists, linked, updated, note: desc };
+          return { ok: true, path, rel, commit: c.oid, created: !snap.exists, linked, updated, note: desc, ...(img ? { image: true, mime: img.mime, size: img.size } : {}) };
         } catch (e) {
           if (!e.stale) throw e;
         }

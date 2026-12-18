@@ -211,6 +211,8 @@ a.ai:active{transform:scale(.98)}
 input[type=file]{width:100%;padding:10px;border:1px dashed var(--line);border-radius:10px;background:var(--field);margin-bottom:10px}
 .files button{display:flex;width:100%;justify-content:space-between;gap:8px;text-align:left;background:var(--field);color:var(--text);border:1px solid var(--line);border-radius:10px;padding:9px 12px;margin:6px 0 0;cursor:pointer;font:12.5px ui-monospace,SFMono-Regular,Menlo,monospace}
 .files small{color:var(--sub)}
+.preview{margin:10px 0 0}.preview img{display:block;max-width:100%;max-height:70vh;margin:0 auto;border-radius:10px;border:1px solid var(--line);background:var(--field)}
+.preview figcaption{display:flex;justify-content:space-between;align-items:center;gap:8px;margin-top:6px;color:var(--sub);font:12.5px ui-monospace,SFMono-Regular,Menlo,monospace}
 .sum{display:grid;grid-template-columns:repeat(auto-fill,minmax(140px,1fr));gap:8px;margin:4px 0 14px}
 .sum div{border:1px solid var(--line);border-radius:12px;padding:8px 10px;background:var(--field);font-size:13px}
 .sum b{display:flex;align-items:center;gap:6px;font-size:14px}
@@ -294,14 +296,15 @@ pre.box{white-space:pre-wrap;word-break:break-word;font:12.5px/1.5 ui-monospace,
 <textarea id="block" placeholder="---&#10;source: gemini&#10;project: default&#10;base: (가져온 핸드오프의 updated, 없었으면 none)&#10;---&#10;## 상태&#10;..."></textarea>
 <label class="check"><input id="force" type="checkbox"> base 없이 저장(최신본을 확인하고 합쳤을 때만)</label>
 <div class="btns"><button class="btn" id="save">저장</button></div></section>
-<section class="card"><h2>파일 올리기</h2><p class="lead">ChatGPT·Gemini·Copilot·Grok이 만든 코드·문서를 files/에 저장해요. 핸드오프 '파일' 목록에 경로가 들어가서 다음 AI가 찾아 쓸 수 있어요. 글(텍스트) 파일만, 한 파일 50만 자까지.</p>
+<section class="card"><h2>파일 올리기</h2><p class="lead">ChatGPT·Gemini·Copilot·Grok이 만든 코드·문서·그림을 files/에 저장해요. 핸드오프 '파일' 목록에 경로가 들어가서 다음 AI가 찾아 쓸 수 있어요. 글 파일은 50만 자까지, 그림은 png·jpg·webp·gif 한 장 5MB까지.</p>
 <input type="file" id="upFile" multiple>
 <label class="f"><span>또는 내용 붙여넣기(폰에서 편해요)</span><textarea id="upText" style="min-height:110px" placeholder="AI가 준 코드를 붙여넣으세요. 첫 줄이 '# file: app.py'면 이름을 알아서 채워요."></textarea></label>
 <div class="grid2"><label class="f"><span>저장 이름(파일 하나일 때)</span><input id="upName" autocomplete="off" placeholder="예: app.py 또는 src/app.py"></label>
 <label class="f"><span>한 줄 설명(선택)</span><input id="upNote" maxlength="120" autocomplete="off" placeholder="예: 로그인 화면 코드"></label></div>
 <label class="check"><input id="upLink" type="checkbox" checked> 핸드오프 '파일' 목록에 넣기</label>
 <div class="btns"><button class="btn" id="upSave">파일 저장</button><button class="btn ghost" id="upList">올린 파일 보기</button></div>
-<div class="files" id="upFiles"></div></section>
+<div class="files" id="upFiles"></div>
+<figure class="preview" id="upPrev" hidden><img id="upImg" alt=""><figcaption><span id="upCap"></span><button class="btn ghost" id="upCopyPath" type="button">경로 복사</button></figcaption></figure></section>
 </div>
 
 <div data-page="hist" hidden>
@@ -501,34 +504,65 @@ $("save").onclick = async function () {
   if (r.ok) {
     $("block").value = ""; loaded.tasks = false;
     await load(true);
-    var extra = (d.merged ? NL + "그 사이 다른 저장이 있어서 합쳐서 저장했어요." : "") + (d.kept ? NL + "블록에 빠진 다른 AI 할 일 " + d.kept + "개는 그대로 남겨 뒀어요." : "");
+    var extra = (d.merged ? NL + "그 사이 다른 저장이 있어서 합쳐서 저장했어요." : "") + (d.kept ? NL + "블록에 빠진 다른 AI 할 일 " + d.kept + "개는 그대로 남겨 뒀어요." : "") + (d.replaced ? NL + "다른 AI 할 일 " + d.replaced + "개는 고쳐 쓴 것으로 보고 옛 줄을 뺐어요." : "");
     msg("저장했어요. " + fmt(d.updated) + extra + NL + "불러오는 곳: " + (d.page || pageLink()), true);
   } else msg("저장 안 됨 (" + r.status + "): " + (d.error || ""), true);
 };
 
 // ---- 파일 올리기 ----
-var MAX_UP = 500000;
+var MAX_UP = 500000, MAX_IMG = 5 * 1024 * 1024;
+var IMG_EXT = { "image/png": "png", "image/jpeg": "jpg", "image/webp": "webp", "image/gif": "gif" };
 // 첫 줄 주석 "file: app.py"(또는 "파일: ...")에서 이름을 읽는다.
 function nameFromText(t) { var m = /^\s*(?:#|\/\/|--|;|<!--|\/\*|\*)?\s*(?:file|파일|filename)\s*[:：]\s*([^\s*>]+)/i.exec(String(t || "").split(NL)[0] || ""); return m ? m[1] : ""; }
 $("upFile").onchange = function () { var f = $("upFile").files; if (f.length === 1 && !$("upName").value.trim()) $("upName").value = f[0].name; };
 $("upText").addEventListener("input", function () { if (!$("upName").value.trim()) { var n = nameFromText($("upText").value); if (n) $("upName").value = n; } });
-async function readText(file) {
-  if (file.size > MAX_UP * 4) throw new Error(file.name + ": 너무 커요(50만 자까지)");
-  var buf = await file.arrayBuffer();
-  var t;
-  try { t = new TextDecoder("utf-8", { fatal: true }).decode(buf); } catch (e) { throw new Error(file.name + ": 글(텍스트) 파일이 아니에요. 그림·zip은 올릴 수 없어요"); }
-  if (t.indexOf(String.fromCharCode(0)) >= 0) throw new Error(file.name + ": 글(텍스트) 파일이 아니에요");
-  if (t.length > MAX_UP) throw new Error(file.name + ": 너무 커요(50만 자까지)");
-  return t;
+function extOfName(n) { var m = /\.([a-z0-9]+)$/i.exec(n || ""); return m ? m[1].toLowerCase() : ""; }
+function isImgExt(e) { return e === "png" || e === "jpg" || e === "jpeg" || e === "webp" || e === "gif"; }
+// 앞 바이트로 그림 종류(서버와 같은 규칙)
+function sniffImg(b) {
+  function at(i, a) { for (var j = 0; j < a.length; j++) if (b[i + j] !== a[j]) return false; return true; }
+  if (b.length >= 8 && at(0, [137, 80, 78, 71, 13, 10, 26, 10])) return "image/png";
+  if (b.length >= 3 && at(0, [255, 216, 255])) return "image/jpeg";
+  if (b.length >= 6 && at(0, [71, 73, 70, 56]) && (b[4] === 55 || b[4] === 57) && b[5] === 97) return "image/gif";
+  if (b.length >= 12 && at(0, [82, 73, 70, 70]) && at(8, [87, 69, 66, 80])) return "image/webp";
+  return null;
 }
-async function upload(nm, content, overwrite) {
-  var r = await fetch("/file", { method: "POST", headers: hdr(true), body: JSON.stringify({ project: proj(), name: nm, content: content, note: $("upNote").value.trim(), from: "web", link: $("upLink").checked, overwrite: !!overwrite }) });
+function toB64(bytes) { var s = ""; for (var i = 0; i < bytes.length; i += 32768) s += String.fromCharCode.apply(null, bytes.subarray(i, i + 32768)); return btoa(s); }
+function kb(n) { return n >= 1048576 ? (n / 1048576).toFixed(1) + "MB" : Math.max(1, Math.round(n / 1024)) + "KB"; }
+// 파일 하나를 읽어 {name, content, encoding}. 그림이면 base64, 이름 확장자를 실제 종류에 맞춘다(다르면 물어봄).
+async function readUp(file, nm) {
+  var bytes = new Uint8Array(await file.arrayBuffer());
+  var mime = sniffImg(bytes);
+  if (mime) {
+    if (bytes.length > MAX_IMG) throw new Error(nm + ": 그림이 너무 커요(" + kb(bytes.length) + "). 한 장 5MB까지예요");
+    var want = IMG_EXT[mime], e = extOfName(nm);
+    var ok = e === want || (want === "jpg" && e === "jpeg");
+    if (!isImgExt(e)) nm = nm + "." + want;
+    else if (!ok) {
+      var fixed = nm.slice(0, nm.length - e.length) + want;
+      if (!confirm(nm + "은 실제로 " + want.toUpperCase() + " 그림이에요. " + fixed + " 이름으로 올릴까요?")) throw new Error(nm + ": 이름과 그림 종류가 달라서 안 올렸어요");
+      nm = fixed;
+    }
+    return { name: nm, content: toB64(bytes), encoding: "base64", size: bytes.length };
+  }
+  if (isImgExt(extOfName(nm)) || /^image\//.test(file.type || "")) throw new Error(nm + ": 그림은 png·jpg·webp·gif만 올릴 수 있어요(아이폰 HEIC·SVG는 안 돼요)");
+  if (bytes.length > MAX_UP * 4) throw new Error(nm + ": 너무 커요(50만 자까지)");
+  var t;
+  try { t = new TextDecoder("utf-8", { fatal: true }).decode(bytes); } catch (err) { throw new Error(nm + ": 글(텍스트) 파일도, png·jpg·webp·gif 그림도 아니에요. zip 같은 파일은 올릴 수 없어요"); }
+  if (t.indexOf(String.fromCharCode(0)) >= 0) throw new Error(nm + ": 글(텍스트) 파일이 아니에요");
+  if (t.length > MAX_UP) throw new Error(nm + ": 너무 커요(50만 자까지)");
+  return { name: nm, content: t };
+}
+async function upload(job, overwrite) {
+  var body = { project: proj(), name: job.name, content: job.content, note: $("upNote").value.trim(), from: "web", link: $("upLink").checked, overwrite: !!overwrite };
+  if (job.encoding) body.encoding = job.encoding;
+  var r = await fetch("/file", { method: "POST", headers: hdr(true), body: JSON.stringify(body) });
   var d = await r.json().catch(function () { return {}; });
   if (r.status === 409 && !overwrite && /이미 있/.test(d.error || "")) {
-    if (confirm(nm + " 파일이 이미 있어요. 덮어쓸까요?")) return upload(nm, content, true);
+    if (confirm(job.name + " 파일이 이미 있어요. 덮어쓸까요?")) return upload(job, true);
     return { skipped: true };
   }
-  if (!r.ok) throw new Error(nm + ": " + (r.status === 401 ? "키가 맞지 않아요." : d.error || "오류 " + r.status));
+  if (!r.ok) throw new Error(job.name + ": " + (r.status === 401 ? "키가 맞지 않아요." : r.status === 413 && !d.error ? "너무 커요." : d.error || "오류 " + r.status));
   return d;
 }
 $("upSave").onclick = async function () {
@@ -542,8 +576,9 @@ $("upSave").onclick = async function () {
   msg("저장하는 중...", true);
   for (var i = 0; i < jobs.length; i++) {
     try {
-      var c = jobs[i].file ? await readText(jobs[i].file) : jobs[i].text;
-      var d = await upload(jobs[i].name, c, false);
+      var job = jobs[i].file ? await readUp(jobs[i].file, jobs[i].name) : { name: jobs[i].name, content: jobs[i].text };
+      if (jobs.length > 1) msg("저장하는 중... (" + (i + 1) + "/" + jobs.length + ") " + job.name, true);
+      var d = await upload(job, false);
       if (!d.skipped) done.push(d);
     } catch (e) { fail.push(e.message); }
   }
@@ -551,6 +586,23 @@ $("upSave").onclick = async function () {
   var linked = done.filter(function (d) { return d.linked; }).length;
   msg((done.length ? "저장했어요: " + done.map(function (d) { return d.rel; }).join(", ") + (linked ? NL + "핸드오프 '파일' 목록에 넣었어요. AI가 다음에 가져갈 때 보여요." : NL + "아직 이 프로젝트 핸드오프가 없어 목록에는 안 넣었어요.") : "") + (fail.length ? NL + "안 됨: " + fail.join(NL) : ""), true);
 };
+var prevUrl = "", prevRel = "";
+// 그림 보기: 키는 헤더로 보내고 받은 그림을 이 페이지 안에서만 보여 준다(주소에 키 없음).
+async function showImage(rel) {
+  msg("그림 불러오는 중...");
+  try {
+    var r = await fetch("/raw?path=" + encodeURIComponent(rel), { headers: hdr() });
+    if (!r.ok) { var d = await r.json().catch(function () { return {}; }); throw new Error(d.error || "오류 " + r.status); }
+    var blob = await r.blob();
+    if (prevUrl) URL.revokeObjectURL(prevUrl);
+    prevUrl = URL.createObjectURL(blob); prevRel = rel;
+    $("upImg").src = prevUrl; $("upImg").alt = rel;
+    $("upCap").textContent = rel + " · " + kb(blob.size);
+    $("upPrev").hidden = false; $("upPrev").scrollIntoView({ behavior: "smooth", block: "nearest" });
+    msg("");
+  } catch (e) { msg(rel + ": " + e.message); }
+}
+$("upCopyPath").onclick = function () { if (prevRel) copyText(prevRel, "경로를 복사했어요: " + prevRel); };
 async function listFiles(quiet) {
   if (needKey()) return;
   var box = $("upFiles"); box.textContent = "";
@@ -560,8 +612,9 @@ async function listFiles(quiet) {
     if (!items.length) { if (!quiet) msg("아직 올린 파일이 없어요."); return; }
     items.forEach(function (it) {
       var rel = it.path.replace(/^sync\//, "");
-      var b = el("button"); b.appendChild(el("span", null, rel)); b.appendChild(el("small", null, Math.max(1, Math.round((it.size || 0) / 1024)) + "KB · 경로 복사"));
-      b.onclick = function () { copyText(rel, "경로를 복사했어요: " + rel); };
+      var img = isImgExt(extOfName(rel));
+      var b = el("button"); b.appendChild(el("span", null, rel)); b.appendChild(el("small", null, kb(it.size || 0) + (img ? " · 그림 보기" : " · 경로 복사")));
+      b.onclick = img ? function () { showImage(rel); } : function () { copyText(rel, "경로를 복사했어요: " + rel); };
       box.appendChild(b);
     });
   } catch (e) { msg(e.message); }

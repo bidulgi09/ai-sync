@@ -392,15 +392,58 @@ export function mergeBodies(base, theirs, ours) {
 
 // 다른 AI의 안 끝난 할 일은 지우지 못한다. 저장본에 빠져 있으면 되살린다(붙여넣기 AI가 블록을 다시 쓰다 빠뜨려도 안전).
 // 빼려면 [-](취소)로 바꾸거나 웹 페이지에서 지운다.
+// 단, 고쳐 쓰기는 지운 것으로 보지 않는다. 옛 줄이 빠지고, 같은 담당의 새 줄(지금 최신본에 없던 줄, 즉 저장하는 AI가 쓴 줄)이
+// 옛 줄과 글자가 많이 겹치면(겹침 비율 ≥ 0.5) 그 새 줄이 옛 줄을 바꾼 것으로 본다. 새 줄 하나는 옛 줄 하나만 바꾼다.
+// 짝이 없는 옛 줄(그냥 빠진 줄, 담당이 다른 새 줄, 전혀 다른 새 할 일)은 예전처럼 되살린다.
+export const REWORD_MIN = 0.5;
+function bigrams(s) {
+  const t = String(s || "").toLowerCase().replace(/\s+/g, "");
+  if (t.length < 2) return new Set(t ? [t] : []);
+  const out = new Set();
+  for (let i = 0; i < t.length - 1; i++) out.add(t.slice(i, i + 2));
+  return out;
+}
+// 짧은 쪽 글자쌍 중 몇 %가 긴 쪽에도 있는지(덧붙여 고친 경우도 1에 가깝다).
+export function textOverlap(a, b) {
+  const A = bigrams(a);
+  const B = bigrams(b);
+  if (!A.size || !B.size) return 0;
+  let n = 0;
+  for (const x of A) if (B.has(x)) n++;
+  return n / Math.min(A.size, B.size);
+}
 export function keepOthersTasks(current, incoming) {
-  if (!SOURCES.includes(incoming.source)) return { body: incoming, kept: 0 };
+  if (!SOURCES.includes(incoming.source)) return { body: incoming, kept: 0, replaced: 0 };
   const have = new Set((incoming.tasks || []).map(taskKey));
-  const add = (current?.tasks || []).filter((l) => {
+  const curKeys = new Set((current?.tasks || []).map(taskKey));
+  const missing = (current?.tasks || []).filter((l) => {
     const t = parseTask(l);
     return t.status === "open" && t.owner && t.owner !== incoming.source && !have.has(taskKey(l));
   });
-  if (!add.length) return { body: incoming, kept: 0 };
-  return { body: { ...incoming, tasks: [...(incoming.tasks || []), ...add] }, kept: add.length };
+  if (!missing.length) return { body: incoming, kept: 0, replaced: 0 };
+  // 저장하는 AI가 새로 쓴 줄(최신본에 없던 할 일) 중 같은 담당 줄과 짝짓기. 겹침이 큰 쌍부터.
+  const fresh = (incoming.tasks || []).map(parseTask).filter((t) => t.owner && !curKeys.has(t.text.replace(/\s+/g, " ").toLowerCase()));
+  const pairs = [];
+  missing.forEach((l, i) => {
+    const old = parseTask(l);
+    fresh.forEach((t, j) => {
+      if (t.owner !== old.owner) return;
+      const r = textOverlap(old.text, t.text);
+      if (r >= REWORD_MIN) pairs.push([r, i, j]);
+    });
+  });
+  pairs.sort((a, b) => b[0] - a[0]);
+  const usedOld = new Set();
+  const usedNew = new Set();
+  for (const [, i, j] of pairs) {
+    if (usedOld.has(i) || usedNew.has(j)) continue;
+    usedOld.add(i);
+    usedNew.add(j);
+  }
+  const add = missing.filter((_, i) => !usedOld.has(i));
+  const replaced = usedOld.size;
+  if (!add.length) return { body: incoming, kept: 0, replaced };
+  return { body: { ...incoming, tasks: [...(incoming.tasks || []), ...add] }, kept: add.length, replaced };
 }
 
 // ---- 파일 저장(웹 페이지 올리기, 확장의 코드 블록 저장) ----
@@ -427,7 +470,45 @@ export function assertTextFile(content) {
   if (typeof content !== "string") throw new SyncError(400, "content가 필요합니다");
   if (!content.trim()) throw new SyncError(400, "빈 파일입니다");
   if (content.length > MAX_FILE) throw new SyncError(413, "파일이 너무 큽니다(50만 자 제한). 나눠서 올리세요");
-  if (/\u0000|\uFFFD{3,}/.test(content)) throw new SyncError(415, "글(텍스트) 파일만 올릴 수 있어요. 그림·zip 같은 파일은 안 돼요");
+  if (/\u0000|\uFFFD{3,}/.test(content)) throw new SyncError(415, "글(텍스트) 파일이 아니에요. 그림(png·jpg·webp·gif)은 그림으로 올리고, zip 같은 파일은 안 돼요");
+}
+
+// ---- 그림 파일(웹 페이지 올리기) ----
+// AI가 그린 그림(웹툰 컷 등)을 files/<project>/에 원래 바이트 그대로 저장한다. 글 파일과 달리 비밀 검사는 하지 않는다.
+// 이름의 확장자와 파일 앞부분(매직 바이트)이 같은 종류여야 한다. SVG는 스크립트를 담을 수 있어 받지 않는다.
+export const IMAGE_TYPES = { png: "image/png", jpg: "image/jpeg", jpeg: "image/jpeg", webp: "image/webp", gif: "image/gif" };
+export const MAX_IMAGE = 5 * 1024 * 1024; // 바이트. base64로 보내면 약 6.7MB
+const EXT_OF = { "image/png": "png", "image/jpeg": "jpg", "image/webp": "webp", "image/gif": "gif" };
+export const extOf = (path) => /\.([a-z0-9]+)$/i.exec(String(path || ""))?.[1]?.toLowerCase() || "";
+export const imageMimeOf = (path) => IMAGE_TYPES[extOf(path)] || null;
+
+// 앞 몇 바이트로 그림 종류를 알아낸다. 모르면 null.
+export function sniffImage(b) {
+  if (!b || b.length < 4) return null;
+  const at = (i, arr) => arr.every((x, j) => b[i + j] === x);
+  if (b.length >= 8 && at(0, [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])) return "image/png";
+  if (at(0, [0xff, 0xd8, 0xff])) return "image/jpeg";
+  if (b.length >= 6 && at(0, [0x47, 0x49, 0x46, 0x38]) && (b[4] === 0x37 || b[4] === 0x39) && b[5] === 0x61) return "image/gif";
+  if (b.length >= 12 && at(0, [0x52, 0x49, 0x46, 0x46]) && at(8, [0x57, 0x45, 0x42, 0x50])) return "image/webp";
+  return null;
+}
+export const b64ToBytes = (b64) => Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
+export const fmtSize = (n) => (n >= 1048576 ? `${(n / 1048576).toFixed(1)}MB` : `${Math.max(1, Math.round(n / 1024))}KB`);
+
+// base64로 온 그림을 검사한다. "data:image/png;base64," 머리와 줄바꿈은 떼어 낸다.
+export function checkImage(name, data) {
+  if (typeof data !== "string") throw new SyncError(400, "content(그림 base64)가 필요합니다");
+  const b64 = data.replace(/^data:[^,]*,/, "").replace(/\s+/g, "");
+  if (!b64) throw new SyncError(400, "빈 파일입니다");
+  if (b64.length % 4 || !/^[A-Za-z0-9+/]+={0,2}$/.test(b64)) throw new SyncError(400, "그림 데이터(base64)가 깨졌어요. 다시 올려 주세요");
+  const size = (b64.length / 4) * 3 - (b64.endsWith("==") ? 2 : b64.endsWith("=") ? 1 : 0);
+  if (size > MAX_IMAGE) throw new SyncError(413, `그림이 너무 커요(${fmtSize(size)}). 한 장 5MB까지예요`);
+  const want = imageMimeOf(name);
+  if (!want) throw new SyncError(415, "그림 이름은 .png .jpg .jpeg .webp .gif 로 끝나야 해요");
+  const got = sniffImage(b64ToBytes(b64.slice(0, 16)));
+  if (!got) throw new SyncError(415, "png·jpg·webp·gif 그림이 아니에요");
+  if (got !== want) throw new SyncError(415, `이 그림은 실제로 ${EXT_OF[got].toUpperCase()}예요. 이름을 .${EXT_OF[got]}로 바꿔 주세요`);
+  return { b64, mime: got, size };
 }
 
 // 핸드오프 `파일` 줄에서 경로 부분(앞의 sync/, 따옴표·백틱은 무시)

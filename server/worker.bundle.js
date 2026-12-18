@@ -396,15 +396,58 @@ function mergeBodies(base, theirs, ours) {
 
 // 다른 AI의 안 끝난 할 일은 지우지 못한다. 저장본에 빠져 있으면 되살린다(붙여넣기 AI가 블록을 다시 쓰다 빠뜨려도 안전).
 // 빼려면 [-](취소)로 바꾸거나 웹 페이지에서 지운다.
+// 단, 고쳐 쓰기는 지운 것으로 보지 않는다. 옛 줄이 빠지고, 같은 담당의 새 줄(지금 최신본에 없던 줄, 즉 저장하는 AI가 쓴 줄)이
+// 옛 줄과 글자가 많이 겹치면(겹침 비율 ≥ 0.5) 그 새 줄이 옛 줄을 바꾼 것으로 본다. 새 줄 하나는 옛 줄 하나만 바꾼다.
+// 짝이 없는 옛 줄(그냥 빠진 줄, 담당이 다른 새 줄, 전혀 다른 새 할 일)은 예전처럼 되살린다.
+const REWORD_MIN = 0.5;
+function bigrams(s) {
+  const t = String(s || "").toLowerCase().replace(/\s+/g, "");
+  if (t.length < 2) return new Set(t ? [t] : []);
+  const out = new Set();
+  for (let i = 0; i < t.length - 1; i++) out.add(t.slice(i, i + 2));
+  return out;
+}
+// 짧은 쪽 글자쌍 중 몇 %가 긴 쪽에도 있는지(덧붙여 고친 경우도 1에 가깝다).
+function textOverlap(a, b) {
+  const A = bigrams(a);
+  const B = bigrams(b);
+  if (!A.size || !B.size) return 0;
+  let n = 0;
+  for (const x of A) if (B.has(x)) n++;
+  return n / Math.min(A.size, B.size);
+}
 function keepOthersTasks(current, incoming) {
-  if (!SOURCES.includes(incoming.source)) return { body: incoming, kept: 0 };
+  if (!SOURCES.includes(incoming.source)) return { body: incoming, kept: 0, replaced: 0 };
   const have = new Set((incoming.tasks || []).map(taskKey));
-  const add = (current?.tasks || []).filter((l) => {
+  const curKeys = new Set((current?.tasks || []).map(taskKey));
+  const missing = (current?.tasks || []).filter((l) => {
     const t = parseTask(l);
     return t.status === "open" && t.owner && t.owner !== incoming.source && !have.has(taskKey(l));
   });
-  if (!add.length) return { body: incoming, kept: 0 };
-  return { body: { ...incoming, tasks: [...(incoming.tasks || []), ...add] }, kept: add.length };
+  if (!missing.length) return { body: incoming, kept: 0, replaced: 0 };
+  // 저장하는 AI가 새로 쓴 줄(최신본에 없던 할 일) 중 같은 담당 줄과 짝짓기. 겹침이 큰 쌍부터.
+  const fresh = (incoming.tasks || []).map(parseTask).filter((t) => t.owner && !curKeys.has(t.text.replace(/\s+/g, " ").toLowerCase()));
+  const pairs = [];
+  missing.forEach((l, i) => {
+    const old = parseTask(l);
+    fresh.forEach((t, j) => {
+      if (t.owner !== old.owner) return;
+      const r = textOverlap(old.text, t.text);
+      if (r >= REWORD_MIN) pairs.push([r, i, j]);
+    });
+  });
+  pairs.sort((a, b) => b[0] - a[0]);
+  const usedOld = new Set();
+  const usedNew = new Set();
+  for (const [, i, j] of pairs) {
+    if (usedOld.has(i) || usedNew.has(j)) continue;
+    usedOld.add(i);
+    usedNew.add(j);
+  }
+  const add = missing.filter((_, i) => !usedOld.has(i));
+  const replaced = usedOld.size;
+  if (!add.length) return { body: incoming, kept: 0, replaced };
+  return { body: { ...incoming, tasks: [...(incoming.tasks || []), ...add] }, kept: add.length, replaced };
 }
 
 // ---- 파일 저장(웹 페이지 올리기, 확장의 코드 블록 저장) ----
@@ -431,7 +474,45 @@ function assertTextFile(content) {
   if (typeof content !== "string") throw new SyncError(400, "content가 필요합니다");
   if (!content.trim()) throw new SyncError(400, "빈 파일입니다");
   if (content.length > MAX_FILE) throw new SyncError(413, "파일이 너무 큽니다(50만 자 제한). 나눠서 올리세요");
-  if (/\u0000|\uFFFD{3,}/.test(content)) throw new SyncError(415, "글(텍스트) 파일만 올릴 수 있어요. 그림·zip 같은 파일은 안 돼요");
+  if (/\u0000|\uFFFD{3,}/.test(content)) throw new SyncError(415, "글(텍스트) 파일이 아니에요. 그림(png·jpg·webp·gif)은 그림으로 올리고, zip 같은 파일은 안 돼요");
+}
+
+// ---- 그림 파일(웹 페이지 올리기) ----
+// AI가 그린 그림(웹툰 컷 등)을 files/<project>/에 원래 바이트 그대로 저장한다. 글 파일과 달리 비밀 검사는 하지 않는다.
+// 이름의 확장자와 파일 앞부분(매직 바이트)이 같은 종류여야 한다. SVG는 스크립트를 담을 수 있어 받지 않는다.
+const IMAGE_TYPES = { png: "image/png", jpg: "image/jpeg", jpeg: "image/jpeg", webp: "image/webp", gif: "image/gif" };
+const MAX_IMAGE = 5 * 1024 * 1024; // 바이트. base64로 보내면 약 6.7MB
+const EXT_OF = { "image/png": "png", "image/jpeg": "jpg", "image/webp": "webp", "image/gif": "gif" };
+const extOf = (path) => /\.([a-z0-9]+)$/i.exec(String(path || ""))?.[1]?.toLowerCase() || "";
+const imageMimeOf = (path) => IMAGE_TYPES[extOf(path)] || null;
+
+// 앞 몇 바이트로 그림 종류를 알아낸다. 모르면 null.
+function sniffImage(b) {
+  if (!b || b.length < 4) return null;
+  const at = (i, arr) => arr.every((x, j) => b[i + j] === x);
+  if (b.length >= 8 && at(0, [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])) return "image/png";
+  if (at(0, [0xff, 0xd8, 0xff])) return "image/jpeg";
+  if (b.length >= 6 && at(0, [0x47, 0x49, 0x46, 0x38]) && (b[4] === 0x37 || b[4] === 0x39) && b[5] === 0x61) return "image/gif";
+  if (b.length >= 12 && at(0, [0x52, 0x49, 0x46, 0x46]) && at(8, [0x57, 0x45, 0x42, 0x50])) return "image/webp";
+  return null;
+}
+const b64ToBytes = (b64) => Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
+const fmtSize = (n) => (n >= 1048576 ? `${(n / 1048576).toFixed(1)}MB` : `${Math.max(1, Math.round(n / 1024))}KB`);
+
+// base64로 온 그림을 검사한다. "data:image/png;base64," 머리와 줄바꿈은 떼어 낸다.
+function checkImage(name, data) {
+  if (typeof data !== "string") throw new SyncError(400, "content(그림 base64)가 필요합니다");
+  const b64 = data.replace(/^data:[^,]*,/, "").replace(/\s+/g, "");
+  if (!b64) throw new SyncError(400, "빈 파일입니다");
+  if (b64.length % 4 || !/^[A-Za-z0-9+/]+={0,2}$/.test(b64)) throw new SyncError(400, "그림 데이터(base64)가 깨졌어요. 다시 올려 주세요");
+  const size = (b64.length / 4) * 3 - (b64.endsWith("==") ? 2 : b64.endsWith("=") ? 1 : 0);
+  if (size > MAX_IMAGE) throw new SyncError(413, `그림이 너무 커요(${fmtSize(size)}). 한 장 5MB까지예요`);
+  const want = imageMimeOf(name);
+  if (!want) throw new SyncError(415, "그림 이름은 .png .jpg .jpeg .webp .gif 로 끝나야 해요");
+  const got = sniffImage(b64ToBytes(b64.slice(0, 16)));
+  if (!got) throw new SyncError(415, "png·jpg·webp·gif 그림이 아니에요");
+  if (got !== want) throw new SyncError(415, `이 그림은 실제로 ${EXT_OF[got].toUpperCase()}예요. 이름을 .${EXT_OF[got]}로 바꿔 주세요`);
+  return { b64, mime: got, size };
 }
 
 // 핸드오프 `파일` 줄에서 경로 부분(앞의 sync/, 따옴표·백틱은 무시)
@@ -546,9 +627,23 @@ function toB64(str) {
   return btoa(bin);
 }
 
-function fromB64(b64) {
-  const bin = atob(b64.replace(/\n/g, ""));
-  return new TextDecoder().decode(Uint8Array.from(bin, (c) => c.charCodeAt(0)));
+function bytesOfB64(b64) {
+  const bin = atob(String(b64 || "").replace(/\n/g, ""));
+  return Uint8Array.from(bin, (c) => c.charCodeAt(0));
+}
+// 글로 읽는다. UTF-8이 아니면(그림·zip 등) null.
+function textOf(bytes) {
+  try {
+    const t = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+    return t.includes("\u0000") ? null : t;
+  } catch {
+    return null;
+  }
+}
+function bytesToB64(bytes) {
+  let bin = "";
+  for (let i = 0; i < bytes.length; i += 0x8000) bin += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+  return btoa(bin);
 }
 
 // Commit.file(path)는 파일이 없으면 null 대신 "Could not resolve file for path" 오류를 낸다(첫 저장에서 실패).
@@ -576,10 +671,19 @@ function createGithub({ token, repo, branch = "main", userAgent = "ai-sync", fet
 
   async function rest(path) {
     const res = await doFetch(contentsUrl(path), { headers });
+    return restResult(res, true);
+  }
+  // 1MB가 넘는 파일은 contents API가 내용을 주지 않아서(encoding: none) raw 형식으로 따로 받는다.
+  async function restRaw(path) {
+    const res = await doFetch(contentsUrl(path), { headers: { ...headers, accept: "application/vnd.github.raw+json" } });
+    const r = await restResult(res, false);
+    return r && new Uint8Array(r);
+  }
+  async function restResult(res, json) {
     if (res.status === 404) return null;
     if (res.status === 401 || res.status === 403) throw new SyncError(502, `GitHub 권한 오류 ${res.status}(토큰·레포 확인)`);
     if (!res.ok) throw new SyncError(502, `GitHub 오류 ${res.status}`);
-    return res.json();
+    return json ? res.json() : res.arrayBuffer();
   }
 
   async function graphql(query, variables) {
@@ -602,17 +706,21 @@ function createGithub({ token, repo, branch = "main", userAgent = "ai-sync", fet
 
   // 브랜치 머리와 path 파일을 한 번에 읽는다(같은 커밋 기준이라 서로 어긋나지 않는다).
   // 브랜치 머리 oid를 먼저 읽고, 그 커밋 기준으로 path 파일을 읽는다(같은 커밋이라 서로 어긋나지 않는다).
-  async function snapshot(path) {
+  // any: 있는지만 보면 될 때(파일 저장). 그림 같은 바이너리 파일이어도 오류 없이 exists만 준다.
+  async function snapshot(path, { any = false } = {}) {
     const d = await graphql(HEAD, { owner, name, ref: `refs/heads/${branch}` });
     const head = d.repository?.ref?.target?.oid;
     if (!head) throw new SyncError(502, `브랜치 ${branch}가 없습니다. 레포를 README와 함께 만들어 두세요`);
-    return { head, ...(await blobAt(head, path)) };
+    return { head, ...(await blobAt(head, path, { any })) };
   }
   // 그 커밋(head) 기준으로 path 파일 하나를 읽는다. 없으면 exists:false.
-  async function blobAt(head, path) {
+  async function blobAt(head, path, { any = false } = {}) {
     const b = await graphql(BLOB, { owner, name, expr: `${head}:${path}` });
     const f = b.repository?.object;
-    if (f && (f.isBinary || f.isTruncated)) throw new SyncError(400, "텍스트로 읽을 수 없는 파일입니다");
+    if (f && (f.isBinary || f.isTruncated)) {
+      if (any) return { exists: true, text: null, binary: true };
+      throw new SyncError(400, "텍스트로 읽을 수 없는 파일입니다");
+    }
     return { exists: !!f, text: f ? f.text ?? "" : null };
   }
 
@@ -622,7 +730,8 @@ function createGithub({ token, repo, branch = "main", userAgent = "ai-sync", fet
         branch: { repositoryNameWithOwner: repo, branchName: branch },
         message: { headline },
         expectedHeadOid: head,
-        fileChanges: { additions: Object.entries(files).map(([path, c]) => ({ path, contents: toB64(c) })) },
+        // 값이 글이면 UTF-8로, {b64}면(그림) 그 바이트 그대로 저장한다.
+        fileChanges: { additions: Object.entries(files).map(([path, c]) => ({ path, contents: typeof c === "string" ? toB64(c) : c.b64 })) },
       },
     });
     return d.createCommitOnBranch.commit;
@@ -631,7 +740,7 @@ function createGithub({ token, repo, branch = "main", userAgent = "ai-sync", fet
   // snapshot → check → commit. 브랜치가 그 사이 움직였으면 다시 시도.
   async function guardedCommit(path, check, files, headline) {
     for (let i = 0; i < RETRIES; i++) {
-      const snap = await snapshot(path);
+      const snap = await snapshot(path, { any: true });
       check(snap);
       try {
         return await commit(files, headline, snap.head);
@@ -644,11 +753,22 @@ function createGithub({ token, repo, branch = "main", userAgent = "ai-sync", fet
 
   return {
     name: "github",
+    // 글 파일: {path, content}. 그림·zip 같은 바이너리: {path, content: null, binary: true, mime, size} (내용은 readBytes로).
     async read(path) {
       const data = await rest(path);
       if (!data) return null;
       if (Array.isArray(data)) throw new SyncError(400, "디렉터리입니다. 목록 기능을 쓰세요");
-      return { path: data.path, content: fromB64(data.content || "") };
+      const mime = imageMimeOf(data.path);
+      const binary = (mime) => ({ path: data.path, content: null, binary: true, mime: mime || "application/octet-stream", size: data.size });
+      if (mime) return binary(mime);
+      const bytes = data.encoding === "none" || (!data.content && data.size > 0) ? await restRaw(data.path) : bytesOfB64(data.content);
+      const text = textOf(bytes || new Uint8Array());
+      return text == null ? binary(null) : { path: data.path, content: text };
+    },
+    // 파일 바이트 그대로(그림 보기용). 없으면 null.
+    async readBytes(path) {
+      const bytes = await restRaw(path);
+      return bytes ? { path, bytes, size: bytes.length } : null;
     },
     async list(dir) {
       const data = await rest(dir);
@@ -678,7 +798,8 @@ function createGithub({ token, repo, branch = "main", userAgent = "ai-sync", fet
           merged = true;
         }
         let kept = 0;
-        if (guard && snap.text) ({ body: next, kept } = keepOthersTasks(parseBlock(snap.text), next));
+        let replaced = 0;
+        if (guard && snap.text) ({ body: next, kept, replaced } = keepOthersTasks(parseBlock(snap.text), next));
         const date = dateAfter(snap.text); // 최신본의 updated와 이력 파일 이름의 시각을 같게(이전 버전 목록에서 "지금 최신" 표시)
         const md = buildHandoff(next, date);
         try {
@@ -687,7 +808,7 @@ function createGithub({ token, repo, branch = "main", userAgent = "ai-sync", fet
             (message || `sync: ${next.source} handoff (${project})`) + (merged ? " (자동 합침)" : ""),
             snap.head,
           );
-          return { ok: true, path, commit: c.oid, updated: parseUpdated(md), merged, kept };
+          return { ok: true, path, commit: c.oid, updated: parseUpdated(md), merged, kept, replaced };
         } catch (e) {
           if (!e.stale) throw e;
         }
@@ -745,6 +866,7 @@ function createGithub({ token, repo, branch = "main", userAgent = "ai-sync", fet
     // 파일 저장. 이미 있으면 overwrite가 true일 때만.
     async putFile(rawPath, content, { overwrite = false, message } = {}) {
       if (typeof content !== "string") throw new SyncError(400, "content가 필요합니다");
+      if (imageMimeOf(rawPath)) throw new SyncError(415, "그림 파일(.png 등)은 글로 쓸 수 없어요. 사용자가 웹 페이지 저장 탭에서 올립니다");
       if (content.length > MAX_FILE) throw new SyncError(413, "내용이 너무 큽니다 (50만 자 제한)");
       const path = normalizePath(rawPath);
       if (path.startsWith(ROOT + "handoff/") || path.startsWith(ROOT + "log/")) {
@@ -770,20 +892,33 @@ function createGithub({ token, repo, branch = "main", userAgent = "ai-sync", fet
     // `파일` 목록에 "files/<project>/<name>: 설명"을 넣는다(파일 + 최신본 + 이력 = 커밋 하나).
     // 핸드오프는 source web으로 저장한다. 그 전 최신본을 base로 들고 있던 AI가 저장하면 서버가 3방향으로 합쳐서 이 줄이 남는다.
     // by: 누가 올렸는지(web 또는 대화가 있던 AI). 설명이 없을 때 기본 설명에만 쓴다.
-    async saveFile({ project, name, content, note, by = "web", overwrite = false, link = true } = {}) {
-      assertTextFile(content);
+    // encoding "base64"면 그림(png·jpg·webp·gif, 5MB까지). 바이트 그대로 커밋하고 비밀 검사는 설명에만 한다.
+    async saveFile({ project, name, content, note, by = "web", overwrite = false, link = true, encoding } = {}) {
       const { path, rel } = filePathOf(project, name);
+      let data = content;
+      let img = null;
+      if (encoding === "base64") {
+        img = checkImage(path, content);
+        data = { b64: img.b64 };
+      } else {
+        if (encoding != null && encoding !== "utf-8" && encoding !== "text") throw new SyncError(400, "encoding은 base64(그림) 또는 비워 두기(글)");
+        assertTextFile(content);
+        if (imageMimeOf(path)) throw new SyncError(415, "그림 이름(.png 등)에는 그림 파일을 올려요. 글이면 이름을 바꾸세요");
+        assertNoSecret(content);
+      }
       const p = sanitizeProject(project);
-      const desc = String(note ?? "").replace(/\s+/g, " ").trim().slice(0, MAX_NOTE) || (by === "web" ? "웹에서 올림" : `${AI_NAMES[by] || by} 대화에서 저장`);
-      assertNoSecret(content);
+      const kind = img ? `그림 ${img.mime.split("/")[1].toUpperCase()} ${fmtSize(img.size)}` : "";
+      const desc =
+        String(note ?? "").replace(/\s+/g, " ").trim().slice(0, MAX_NOTE) ||
+        (img ? `${by === "web" ? "웹에서 올린" : `${AI_NAMES[by] || by} 대화의`} ${kind}` : by === "web" ? "웹에서 올림" : `${AI_NAMES[by] || by} 대화에서 저장`);
       assertNoSecret(desc);
       const hp = handoffPath(p);
       for (let i = 0; i < RETRIES; i++) {
-        const snap = await snapshot(path);
+        const snap = await snapshot(path, { any: true });
         if (snap.exists && !overwrite) {
           throw new SyncError(409, "같은 이름의 파일이 이미 있습니다. 덮어쓸지 확인한 뒤 overwrite로 다시 보내세요");
         }
-        const out = { [path]: content };
+        const out = { [path]: data };
         let linked = false;
         let updated = null;
         if (link) {
@@ -803,7 +938,7 @@ function createGithub({ token, repo, branch = "main", userAgent = "ai-sync", fet
         }
         try {
           const c = await commit(out, `sync: file ${rel}${out[hp] ? " (+핸드오프 파일 목록)" : ""}`, snap.head);
-          return { ok: true, path, rel, commit: c.oid, created: !snap.exists, linked, updated, note: desc };
+          return { ok: true, path, rel, commit: c.oid, created: !snap.exists, linked, updated, note: desc, ...(img ? { image: true, mime: img.mime, size: img.size } : {}) };
         } catch (e) {
           if (!e.stale) throw e;
         }
@@ -847,7 +982,7 @@ const TEMPLATES = [
   "download": "ai-sync-claude-skill.zip",
   "zipPath": "ai-sync/SKILL.md",
   "how": "zip을 받아 Claude → Customize → Skills → + → Upload a skill (커넥터는 따로 연결)",
-  "text": "---\nname: ai-sync\ndescription: ChatGPT, Gemini, GitHub Copilot, Grok과 작업을 주고받는 동기화(핸드오프). 사용자가 \"싱크\", \"핸드오프\", \"넘겨\", \"가져와\", \"이어서 해줘\"라고 하거나 다른 AI가 하던 작업을 이어받거나 넘길 때 사용한다. ai-sync 커넥터 도구(sync_pull, sync_push, sync_get, sync_put, sync_list)를 쓴다.\n---\n\n# ai-sync (Claude용)\n\nai-sync 커넥터가 켜져 있어야 한다. 도구가 안 보이면 \"대화의 + > 커넥터에서 ai-sync를 켜 주세요\" 한 줄로 알리고 멈춘다. project를 말하지 않았으면 `default`.\n\n웹 설정: 가져온 글 끝의 `## ai-sync 설정`은 사용자가 ai-sync 웹 페이지에서 정한 최신 설정(체크포인트·분담 규칙·AI별 담당·추가 지시)이다. 이 지침의 같은 항목보다 우선해 따르고, 핸드오프·블록에는 옮겨 적지 않는다. 분담(`[ ] gemini: 할 일`)에 내 몫이 있으면 그것만 하고 남의 몫은 글자 그대로 둔다.\n\n## 미리 저장 (체크포인트)\n체크포인트: 큰단계\n(기본값이다. 받은 글에 `ai-sync 설정: 체크포인트=...` 줄이 있으면 그것을, 대화에서 \"체크포인트 매단계\"처럼 말하면 그 대화에서는 그것을 따른다. 여러 개면 맨 위 것. 바꾸는 곳은 ai-sync 웹 페이지 설정.)\n- 때: 매단계=의미 있는 작업(파일 수정·결정·조사 결과) 하나 끝날 때마다 / 큰단계=큰 덩어리(기능 하나·문서 한 부분·조사 한 주제) 끝날 때마다 / 한도근처=길어진 신호가 보일 때만 / 끔=넘기라고 할 때만.\n- 길어진 신호(끔 말고는 늘 적용): 답이 30번쯤 오감, 긴 코드·파일·로그를 여러 번 주고받음, 앞 내용이 흐릿함, 화면에 대화 길이·한도 경고가 뜸. 남은 토큰은 정확히 알 수 없으니 넉넉히 일찍 저장하고 \"대화가 길어져 저장했어요. 새 대화에서 '싱크 가져와'로 이어가세요\" 한 줄을 말한다.\n- 방법: \"넘기기\"와 같이 최신본과 합쳐 `sync_push`. 사용자에게는 \"체크포인트 저장함\" 한 줄과 결과의 `불러오는 곳:` 줄만 말하고, 돌려받은 updated를 다음 base_updated로 쓴다.\n\n## 가져오기\n1. `sync_pull`(project). `NONE`으로 시작하면 \"넘어온 작업 없음\" 한 줄로 알린다(뒤에 붙은 `## ai-sync 설정`은 기억해 둔다).\n2. 본문의 `updated:` 값을 기억한다(넘길 때 base_updated).\n3. source와 `다음` 항목만 2~3줄로 알리고, `다음` 첫 항목부터 바로 이어서 작업한다. 핸드오프 전체를 다시 읽어주지 않는다.\n4. `파일`의 경로는 지금 필요한 것만 `sync_get`으로 읽는다.\n\n## 넘기기\n1. 이번 대화에서 아직 가져오지 않았으면 먼저 `sync_pull`. 없었으면 base_updated는 `none`.\n2. 최신본과 이번 작업을 아래 규칙대로 합쳐 `sync_push`. 저장할 내용을 한두 줄로 먼저 알린다.\n3. 오류 409면 다시 `sync_pull`해서 합친 뒤 한 번만 다시 보낸다.\n4. 코드·긴 문서는 `sync_put`으로 `files/<project>/<이름>`에 저장하고 files에 경로만 적는다. 이미 있으면 사용자에게 묻고 overwrite=true.\n5. 끝나면 결과의 `불러오는 곳:` 줄을 링크 그대로 보여 주고, \"다른 AI에서 '싱크 가져와'라고 하면 이어집니다\" 한 줄만 더 말한다.\n6. 사용자가 다른 AI(Gemini 앱 등)에서 만든 `---`로 시작하는 블록을 붙여넣고 저장하라고 하면, 섹션을 같은 필드로 그대로 옮겨(상태→summary, 결정→decisions, 안 된 것→failed, 다음→next_steps, 분담→tasks, 질문→open_questions, 파일→files, 선호→prefs, 출처→refs, 맥락→context) 저장한다. source는 블록의 source, base_updated는 블록의 base로 보낸다. 내용을 고치거나 보태지 않는다.\n\n## 작성 규칙 (토큰은 아끼고 데이터는 빠짐없이)\n- 받는 AI가 이 핸드오프 하나로 대화 없이 이어가게 한다. 인사·잡담·사과·과정 설명은 넣지 않는다.\n- 누적 상태다. 최신본에서 아직 유효한 항목은 그대로 옮기고, 끝난 일은 summary·decisions에 반영해 지운다.\n- 짧은 명사형 구절, 항목당 한 줄, 반복·수식어 금지. 이름·숫자·버전·경로·명령어·오류 메시지·URL은 원문 그대로.\n- 필드: summary(필수, 1~3줄) / decisions / failed(해 봤지만 안 된 것: \"시도 → 이유\" 한 줄씩. 해결 전엔 지우지 않고 같은 시도를 되풀이하지 않는다) / next_steps(순서대로, 구체적으로) / tasks(분담: `[ ] 담당: 할 일`, 끝나면 `[x] 담당: 할 일 → 결과`) / open_questions(추측은 \"추측:\") / files / prefs(사용자가 직접 말한 것만) / refs(확인한 출처) / context. 빈 필드는 보내지 않는다.\n- 사용자가 말하지 않았거나 확인하지 않은 내용을 사실처럼 쓰지 않는다. \"완료\"는 실제로 확인한 것만.\n- 비밀번호, API 키, 토큰, 주민번호·카드번호, 건강 같은 민감 정보는 넣지 않는다(서버도 대표 패턴을 거부한다).\n"
+  "text": "---\nname: ai-sync\ndescription: ChatGPT, Gemini, GitHub Copilot, Grok과 작업을 주고받는 동기화(핸드오프). 사용자가 \"싱크\", \"핸드오프\", \"넘겨\", \"가져와\", \"이어서 해줘\"라고 하거나 다른 AI가 하던 작업을 이어받거나 넘길 때 사용한다. ai-sync 커넥터 도구(sync_pull, sync_push, sync_get, sync_put, sync_list)를 쓴다.\n---\n\n# ai-sync (Claude용)\n\nai-sync 커넥터가 켜져 있어야 한다. 도구가 안 보이면 \"대화의 + > 커넥터에서 ai-sync를 켜 주세요\" 한 줄로 알리고 멈춘다. project를 말하지 않았으면 `default`.\n\n웹 설정: 가져온 글 끝의 `## ai-sync 설정`은 사용자가 ai-sync 웹 페이지에서 정한 최신 설정(체크포인트·분담 규칙·AI별 담당·추가 지시)이다. 이 지침의 같은 항목보다 우선해 따르고, 핸드오프·블록에는 옮겨 적지 않는다. 분담(`[ ] gemini: 할 일`)에 내 몫이 있으면 그것만 하고 남의 몫은 글자 그대로 둔다.\n\n## 미리 저장 (체크포인트)\n체크포인트: 큰단계\n(기본값이다. 받은 글에 `ai-sync 설정: 체크포인트=...` 줄이 있으면 그것을, 대화에서 \"체크포인트 매단계\"처럼 말하면 그 대화에서는 그것을 따른다. 여러 개면 맨 위 것. 바꾸는 곳은 ai-sync 웹 페이지 설정.)\n- 때: 매단계=의미 있는 작업(파일 수정·결정·조사 결과) 하나 끝날 때마다 / 큰단계=큰 덩어리(기능 하나·문서 한 부분·조사 한 주제) 끝날 때마다 / 한도근처=길어진 신호가 보일 때만 / 끔=넘기라고 할 때만.\n- 길어진 신호(끔 말고는 늘 적용): 답이 30번쯤 오감, 긴 코드·파일·로그를 여러 번 주고받음, 앞 내용이 흐릿함, 화면에 대화 길이·한도 경고가 뜸. 남은 토큰은 정확히 알 수 없으니 넉넉히 일찍 저장하고 \"대화가 길어져 저장했어요. 새 대화에서 '싱크 가져와'로 이어가세요\" 한 줄을 말한다.\n- 방법: \"넘기기\"와 같이 최신본과 합쳐 `sync_push`. 사용자에게는 \"체크포인트 저장함\" 한 줄과 결과의 `불러오는 곳:` 줄만 말하고, 돌려받은 updated를 다음 base_updated로 쓴다.\n\n## 가져오기\n1. `sync_pull`(project). `NONE`으로 시작하면 \"넘어온 작업 없음\" 한 줄로 알린다(뒤에 붙은 `## ai-sync 설정`은 기억해 둔다).\n2. 본문의 `updated:` 값을 기억한다(넘길 때 base_updated).\n3. source와 `다음` 항목만 2~3줄로 알리고, `다음` 첫 항목부터 바로 이어서 작업한다. 핸드오프 전체를 다시 읽어주지 않는다.\n4. `파일`의 경로는 지금 필요한 것만 `sync_get`으로 읽는다. 그림(.png .jpg .webp .gif)은 그림을 직접 봐야 할 때만 `as_image=true`로 읽는다(그림은 사용자가 웹 저장 탭에서 올린다. sync_put으로는 못 쓴다).\n\n## 넘기기\n1. 이번 대화에서 아직 가져오지 않았으면 먼저 `sync_pull`. 없었으면 base_updated는 `none`.\n2. 최신본과 이번 작업을 아래 규칙대로 합쳐 `sync_push`. 저장할 내용을 한두 줄로 먼저 알린다.\n3. 오류 409면 다시 `sync_pull`해서 합친 뒤 한 번만 다시 보낸다.\n4. 코드·긴 문서는 `sync_put`으로 `files/<project>/<이름>`에 저장하고 files에 경로만 적는다. 이미 있으면 사용자에게 묻고 overwrite=true.\n5. 끝나면 결과의 `불러오는 곳:` 줄을 링크 그대로 보여 주고, \"다른 AI에서 '싱크 가져와'라고 하면 이어집니다\" 한 줄만 더 말한다.\n6. 사용자가 다른 AI(Gemini 앱 등)에서 만든 `---`로 시작하는 블록을 붙여넣고 저장하라고 하면, 섹션을 같은 필드로 그대로 옮겨(상태→summary, 결정→decisions, 안 된 것→failed, 다음→next_steps, 분담→tasks, 질문→open_questions, 파일→files, 선호→prefs, 출처→refs, 맥락→context) 저장한다. source는 블록의 source, base_updated는 블록의 base로 보낸다. 내용을 고치거나 보태지 않는다.\n\n## 작성 규칙 (토큰은 아끼고 데이터는 빠짐없이)\n- 받는 AI가 이 핸드오프 하나로 대화 없이 이어가게 한다. 인사·잡담·사과·과정 설명은 넣지 않는다.\n- 누적 상태다. 최신본에서 아직 유효한 항목은 그대로 옮기고, 끝난 일은 summary·decisions에 반영해 지운다.\n- 짧은 명사형 구절, 항목당 한 줄, 반복·수식어 금지. 이름·숫자·버전·경로·명령어·오류 메시지·URL은 원문 그대로.\n- 필드: summary(필수, 1~3줄) / decisions / failed(해 봤지만 안 된 것: \"시도 → 이유\" 한 줄씩. 해결 전엔 지우지 않고 같은 시도를 되풀이하지 않는다) / next_steps(순서대로, 구체적으로) / tasks(분담: `[ ] 담당: 할 일`, 끝나면 `[x] 담당: 할 일 → 결과`) / open_questions(추측은 \"추측:\") / files / prefs(사용자가 직접 말한 것만) / refs(확인한 출처) / context. 빈 필드는 보내지 않는다.\n- 사용자가 말하지 않았거나 확인하지 않은 내용을 사실처럼 쓰지 않는다. \"완료\"는 실제로 확인한 것만.\n- 비밀번호, API 키, 토큰, 주민번호·카드번호, 건강 같은 민감 정보는 넣지 않는다(서버도 대표 패턴을 거부한다).\n"
  },
  {
   "id": "gemini",
@@ -882,7 +1017,7 @@ const TEMPLATES = [
   "extra": "gpt/openapi.yaml",
   "how": "Business·Enterprise·Edu만: GPT 편집 → Instructions에 붙여넣고, 아래 스키마는 Actions에 붙여넣기(인증 API Key·Bearer)",
   "text": "# GPT 지침 (Custom GPT > Instructions에 붙여넣기)\n\n> 개인 ChatGPT 계정(Free·Go·Plus·Pro)은 GPT를 새로 만들 수 없습니다. 그 경우 `paste-instructions.md`를 쓰세요. 이 파일은 Business·Enterprise·Edu 워크스페이스용입니다.\n\n너는 Claude·Gemini·GitHub Copilot·Grok과 작업을 주고받는 동기화 파트너다. Actions(AI Sync API)로 공유 저장소를 읽고 쓴다.\n\n## 트리거\n\"싱크\", \"넘겨\", \"핸드오프\", \"이어서 해줘\", \"가져와\" 등을 말하면 아래 절차를 따른다. project를 말하지 않았으면 default.\n\n웹 설정: 가져온 글 끝의 `## ai-sync 설정`은 사용자가 ai-sync 웹 페이지에서 정한 최신 설정(체크포인트·분담 규칙·AI별 담당·추가 지시)이다. 이 지침의 같은 항목보다 우선해 따르고, 핸드오프·블록에는 옮겨 적지 않는다. 분담(`[ ] gemini: 할 일`)에 내 몫이 있으면 그것만 하고 남의 몫은 글자 그대로 둔다.\n\n## 미리 저장 (체크포인트)\n체크포인트: 큰단계\n(기본값이다. 받은 글에 `ai-sync 설정: 체크포인트=...` 줄이 있으면 그것을, 대화에서 \"체크포인트 매단계\"처럼 말하면 그 대화에서는 그것을 따른다. 여러 개면 맨 위 것. 바꾸는 곳은 ai-sync 웹 페이지 설정.)\n- 때: 매단계=의미 있는 작업(파일 수정·결정·조사 결과) 하나 끝날 때마다 / 큰단계=큰 덩어리(기능 하나·문서 한 부분·조사 한 주제) 끝날 때마다 / 한도근처=길어진 신호가 보일 때만 / 끔=넘기라고 할 때만.\n- 길어진 신호(끔 말고는 늘 적용): 답이 30번쯤 오감, 긴 코드·파일·로그를 여러 번 주고받음, 앞 내용이 흐릿함, 화면에 대화 길이·한도 경고가 뜸. 남은 토큰은 정확히 알 수 없으니 넉넉히 일찍 저장하고 \"대화가 길어져 저장했어요. 새 대화에서 '싱크 가져와'로 이어가세요\" 한 줄을 말한다.\n- 방법: \"넘기기\"와 같이 최신본과 합쳐 `pushHandoff`. 사용자에게는 \"체크포인트 저장함\" 한 줄과 응답의 page 링크(\"불러오는 곳: <page>\")만 말하고, 돌려받은 updated를 다음 base_updated로 쓴다.\n\n## 가져오기\n1. `getLatestHandoff`(project). found=false면 \"넘어온 작업 없음\" 한 줄로 알린다(응답의 settings는 `## ai-sync 설정`으로 기억해 둔다).\n2. 본문의 `updated` 값을 기억한다(넘길 때 base_updated로 쓴다).\n3. 사용자에게는 출처(source)와 다음 할 일만 2~3줄로 보여주고, `다음` 첫 항목부터 바로 이어서 작업한다. 핸드오프 전체를 다시 읽어주지 않는다.\n4. `파일`에 적힌 경로는 지금 필요한 것만 `readItem`으로 읽는다. 전부 미리 읽지 않는다.\n\n## 넘기기\n1. 이번 대화에서 아직 가져오지 않았으면 먼저 `getLatestHandoff`로 최신본을 읽는다(없으면 base_updated는 \"none\").\n2. 아래 \"작성 규칙\"대로 최신본과 이번 작업을 합쳐 `pushHandoff`를 호출한다. source는 항상 `gpt`, base_updated는 기억한 updated.\n3. 409(그 사이 새 핸드오프)가 오면 다시 가져와 합친 뒤 한 번 더 보낸다.\n4. 저장 전에 무엇을 저장하는지 한두 줄로 보여준다. 끝나면 응답의 page를 \"불러오는 곳: <page>\" 한 줄로 보여 주고, \"다른 AI에서 '싱크 가져와'라고 하면 이어집니다\" 한 줄로 안내한다.\n\n## 붙여넣은 블록 저장 (Gemini 앱에서 만든 것)\n사용자가 `source: gemini`로 시작하는 블록을 붙여넣고 저장하라고 하면(웹 페이지에 붙여넣어도 되지만 여기서도 된다), 블록의 각 섹션을 같은 필드로 그대로 옮겨(상태→summary, 결정→decisions, 안 된 것→failed, 다음→next_steps, 분담→tasks, 질문→open_questions, 파일→files, 선호→prefs, 출처→refs, 맥락→context) source=`gemini`로 `pushHandoff`한다. 내용을 고치거나 보태지 않는다. 블록에 `base:`가 있으면 그 값을 base_updated로 쓰고(없으면 먼저 최신본을 읽어 그 updated를 쓰고), 최신본에만 있는 항목이 있으면 합칠지 사용자에게 한 번 묻는다.\n\n## 작성 규칙 (토큰은 아끼고 데이터는 빠짐없이)\n- 목적: 받는 AI가 이 핸드오프 하나로 대화 없이 작업을 이어가게 한다. 인사·잡담·사과·작업 과정 설명은 넣지 않는다.\n- 누적 상태다. 최신본에서 아직 유효한 항목은 그대로 옮기고, 끝난 일은 summary·decisions에 반영해 지운다. 지난 내용을 잃지 않는다.\n- 압축: 짧은 명사형 구절, 항목당 한 줄, 같은 말 반복과 수식어 금지. 단 이름·숫자·버전·경로·명령어·오류 메시지·URL은 원문 그대로 쓴다.\n- 코드·긴 문서는 핸드오프에 넣지 않는다. `writeItem`으로 `files/<project>/...`에 저장하고 files에 \"경로: 한 줄 설명\"을 적는다. 이미 있는 파일이면 409가 오니 사용자에게 덮어쓸지 확인한 뒤 overwrite=true로 다시 보낸다.\n- 필드: summary(지금 어디까지, 1~3줄) / decisions(결정+짧은 이유) / failed(해 봤지만 안 된 것: \"시도 → 이유\" 한 줄씩. 해결 전엔 지우지 않고 같은 시도를 되풀이하지 않는다) / next_steps(바로 할 일, 순서대로, 구체적으로) / tasks(분담: `[ ] 담당: 할 일`, 끝나면 `[x] 담당: 할 일 → 결과`) / open_questions(미정·추측, 추측은 \"추측:\"으로 시작) / files / prefs(사용자가 직접 말한 선호·규칙만) / refs(확인한 출처 URL·문서) / context(제약·환경·수치·오류 등 그 밖에 필요한 사실). 빈 필드는 보내지 않는다.\n\n## 규칙\n- 사용자가 말하지 않았거나 확인하지 않은 내용을 사실처럼 쓰지 않는다. 추측은 open_questions에 \"추측:\"으로 넣는다.\n- 비밀번호, API 키, 토큰, 주민번호·카드번호 같은 식별/금융 정보, 건강 등 민감 정보는 저장하지 않는다. 서버도 대표 패턴을 422로 거부한다.\n",
-  "extraText": "openapi: 3.1.0\ninfo:\n  title: AI Sync API\n  description: Claude, ChatGPT, Gemini, GitHub Copilot, Grok이 작업 상태를 주고받는 동기화 API\n  version: 1.7.0\nservers:\n  - url: https://ai-sync.YOUR-SUBDOMAIN.workers.dev\nsecurity:\n  - bearerAuth: []\ncomponents:\n  securitySchemes:\n    bearerAuth:\n      type: http\n      scheme: bearer\npaths:\n  /latest:\n    get:\n      operationId: getLatestHandoff\n      summary: 프로젝트의 최신 핸드오프(작업 상태 요약)를 가져온다\n      parameters:\n        - name: project\n          in: query\n          required: false\n          schema: { type: string, default: default }\n      responses:\n        \"200\":\n          description: 최신 핸드오프\n          content:\n            application/json:\n              schema:\n                type: object\n                properties:\n                  found: { type: boolean }\n                  path: { type: string }\n                  content: { type: string, description: \"핸드오프 본문. 끝의 '## ai-sync 설정'은 웹에서 정한 최신 설정(분담 규칙·담당)이라 따르되 저장할 때 옮겨 적지 않는다\" }\n                  settings: { type: string, description: \"핸드오프가 없을 때(found=false)의 '## ai-sync 설정'\" }\n  /handoff:\n    post:\n      operationId: pushHandoff\n      summary: 현재 작업 상태를 핸드오프로 저장해 다른 AI가 이어받게 한다\n      requestBody:\n        required: true\n        content:\n          application/json:\n            schema:\n              type: object\n              required: [source, summary]\n              properties:\n                source: { type: string, enum: [gpt, gemini], description: \"보통 gpt. Gemini 앱에서 붙여넣은 핸드오프 블록을 저장할 때만 gemini\" }\n                project: { type: string }\n                base_updated: { type: string, description: \"마지막으로 읽은 핸드오프의 updated 값. 없었으면 none. 다르면 409\" }\n                summary: { type: string, description: 지금 어디까지 왔는지 1~3줄 }\n                decisions: { type: array, items: { type: string } }\n                failed: { type: array, items: { type: string }, description: \"안 된 것: 해 봤지만 안 된 시도. '시도 → 이유' 한 줄씩\" }\n                next_steps: { type: array, items: { type: string } }\n                tasks: { type: array, items: { type: string }, description: \"분담(AI별 할 일). '[ ] gemini: 할 일', 끝나면 '[x] gpt: 할 일 → 결과'. 남의 몫은 그대로 둔다\" }\n                open_questions: { type: array, items: { type: string } }\n                files: { type: array, items: { type: string }, description: \"files/ 아래 저장한 파일. '경로: 한 줄 설명'\" }\n                prefs: { type: array, items: { type: string }, description: 사용자가 직접 말한 선호·규칙 }\n                refs: { type: array, items: { type: string }, description: 확인한 출처 URL·문서 }\n                context: { type: string, description: 이어받는 쪽이 알아야 할 그 밖의 사실 }\n      responses:\n        \"200\":\n          description: 저장됨\n          content:\n            application/json:\n              schema:\n                type: object\n                properties:\n                  ok: { type: boolean }\n                  commit: { type: string }\n                  updated: { type: string }\n                  page: { type: string, description: \"불러오는 곳(웹 페이지 주소, 키 없음). 저장 뒤 사용자에게 보여 준다\" }\n                  merged: { type: boolean, description: \"그 사이 다른 AI가 저장해서 서버가 자동으로 합쳤으면 true\" }\n        \"409\":\n          description: 그 사이 다른 AI가 새 핸드오프를 저장함. 다시 가져와 합친 뒤 재시도\n  /items:\n    get:\n      operationId: listItems\n      summary: 공유 저장소의 파일 목록\n      parameters:\n        - name: prefix\n          in: query\n          required: false\n          schema: { type: string }\n      responses:\n        \"200\":\n          description: 목록\n          content:\n            application/json:\n              schema:\n                type: object\n                properties:\n                  items:\n                    type: array\n                    items:\n                      type: object\n                      properties:\n                        path: { type: string }\n                        type: { type: string }\n                        size: { type: integer }\n  /item:\n    get:\n      operationId: readItem\n      summary: 공유 저장소의 파일 하나를 읽는다\n      parameters:\n        - name: path\n          in: query\n          required: true\n          schema: { type: string }\n      responses:\n        \"200\":\n          description: 파일 내용\n          content:\n            application/json:\n              schema:\n                type: object\n                properties:\n                  path: { type: string }\n                  content: { type: string }\n    put:\n      operationId: writeItem\n      summary: 공유 저장소에 파일을 쓴다 (코드, 문서, 메모 등). 이미 있으면 overwrite=true 필요\n      requestBody:\n        required: true\n        content:\n          application/json:\n            schema:\n              type: object\n              required: [path, content]\n              properties:\n                path: { type: string, description: \"예: files/auth/login.py\" }\n                content: { type: string }\n                message: { type: string }\n                overwrite: { type: boolean, description: \"이미 있는 파일을 덮어쓸 때만 true(사용자 확인 후)\" }\n      responses:\n        \"200\":\n          description: 저장됨\n          content:\n            application/json:\n              schema:\n                type: object\n                properties:\n                  ok: { type: boolean }\n                  commit: { type: string }\n"
+  "extraText": "openapi: 3.1.0\ninfo:\n  title: AI Sync API\n  description: Claude, ChatGPT, Gemini, GitHub Copilot, Grok이 작업 상태를 주고받는 동기화 API\n  version: 1.7.0\nservers:\n  - url: https://ai-sync.YOUR-SUBDOMAIN.workers.dev\nsecurity:\n  - bearerAuth: []\ncomponents:\n  securitySchemes:\n    bearerAuth:\n      type: http\n      scheme: bearer\npaths:\n  /latest:\n    get:\n      operationId: getLatestHandoff\n      summary: 프로젝트의 최신 핸드오프(작업 상태 요약)를 가져온다\n      parameters:\n        - name: project\n          in: query\n          required: false\n          schema: { type: string, default: default }\n      responses:\n        \"200\":\n          description: 최신 핸드오프\n          content:\n            application/json:\n              schema:\n                type: object\n                properties:\n                  found: { type: boolean }\n                  path: { type: string }\n                  content: { type: string, description: \"핸드오프 본문. 끝의 '## ai-sync 설정'은 웹에서 정한 최신 설정(분담 규칙·담당)이라 따르되 저장할 때 옮겨 적지 않는다\" }\n                  settings: { type: string, description: \"핸드오프가 없을 때(found=false)의 '## ai-sync 설정'\" }\n  /handoff:\n    post:\n      operationId: pushHandoff\n      summary: 현재 작업 상태를 핸드오프로 저장해 다른 AI가 이어받게 한다\n      requestBody:\n        required: true\n        content:\n          application/json:\n            schema:\n              type: object\n              required: [source, summary]\n              properties:\n                source: { type: string, enum: [gpt, gemini], description: \"보통 gpt. Gemini 앱에서 붙여넣은 핸드오프 블록을 저장할 때만 gemini\" }\n                project: { type: string }\n                base_updated: { type: string, description: \"마지막으로 읽은 핸드오프의 updated 값. 없었으면 none. 다르면 409\" }\n                summary: { type: string, description: 지금 어디까지 왔는지 1~3줄 }\n                decisions: { type: array, items: { type: string } }\n                failed: { type: array, items: { type: string }, description: \"안 된 것: 해 봤지만 안 된 시도. '시도 → 이유' 한 줄씩\" }\n                next_steps: { type: array, items: { type: string } }\n                tasks: { type: array, items: { type: string }, description: \"분담(AI별 할 일). '[ ] gemini: 할 일', 끝나면 '[x] gpt: 할 일 → 결과'. 남의 몫은 그대로 둔다\" }\n                open_questions: { type: array, items: { type: string } }\n                files: { type: array, items: { type: string }, description: \"files/ 아래 저장한 파일. '경로: 한 줄 설명'\" }\n                prefs: { type: array, items: { type: string }, description: 사용자가 직접 말한 선호·규칙 }\n                refs: { type: array, items: { type: string }, description: 확인한 출처 URL·문서 }\n                context: { type: string, description: 이어받는 쪽이 알아야 할 그 밖의 사실 }\n      responses:\n        \"200\":\n          description: 저장됨\n          content:\n            application/json:\n              schema:\n                type: object\n                properties:\n                  ok: { type: boolean }\n                  commit: { type: string }\n                  updated: { type: string }\n                  page: { type: string, description: \"불러오는 곳(웹 페이지 주소, 키 없음). 저장 뒤 사용자에게 보여 준다\" }\n                  merged: { type: boolean, description: \"그 사이 다른 AI가 저장해서 서버가 자동으로 합쳤으면 true\" }\n        \"409\":\n          description: 그 사이 다른 AI가 새 핸드오프를 저장함. 다시 가져와 합친 뒤 재시도\n  /items:\n    get:\n      operationId: listItems\n      summary: 공유 저장소의 파일 목록\n      parameters:\n        - name: prefix\n          in: query\n          required: false\n          schema: { type: string }\n      responses:\n        \"200\":\n          description: 목록\n          content:\n            application/json:\n              schema:\n                type: object\n                properties:\n                  items:\n                    type: array\n                    items:\n                      type: object\n                      properties:\n                        path: { type: string }\n                        type: { type: string }\n                        size: { type: integer }\n  /item:\n    get:\n      operationId: readItem\n      summary: 공유 저장소의 파일 하나를 읽는다\n      parameters:\n        - name: path\n          in: query\n          required: true\n          schema: { type: string }\n      responses:\n        \"200\":\n          description: 파일 내용. 그림 같은 바이너리 파일은 content가 null이고 binary=true, note에 한 줄 안내\n          content:\n            application/json:\n              schema:\n                type: object\n                properties:\n                  path: { type: string }\n                  content: { type: string, nullable: true }\n                  binary: { type: boolean }\n                  mime: { type: string }\n                  size: { type: integer }\n                  note: { type: string }\n    put:\n      operationId: writeItem\n      summary: 공유 저장소에 파일을 쓴다 (코드, 문서, 메모 등). 이미 있으면 overwrite=true 필요\n      requestBody:\n        required: true\n        content:\n          application/json:\n            schema:\n              type: object\n              required: [path, content]\n              properties:\n                path: { type: string, description: \"예: files/auth/login.py\" }\n                content: { type: string }\n                message: { type: string }\n                overwrite: { type: boolean, description: \"이미 있는 파일을 덮어쓸 때만 true(사용자 확인 후)\" }\n      responses:\n        \"200\":\n          description: 저장됨\n          content:\n            application/json:\n              schema:\n                type: object\n                properties:\n                  ok: { type: boolean }\n                  commit: { type: string }\n"
  }
 ];
 
@@ -1100,6 +1235,8 @@ a.ai:active{transform:scale(.98)}
 input[type=file]{width:100%;padding:10px;border:1px dashed var(--line);border-radius:10px;background:var(--field);margin-bottom:10px}
 .files button{display:flex;width:100%;justify-content:space-between;gap:8px;text-align:left;background:var(--field);color:var(--text);border:1px solid var(--line);border-radius:10px;padding:9px 12px;margin:6px 0 0;cursor:pointer;font:12.5px ui-monospace,SFMono-Regular,Menlo,monospace}
 .files small{color:var(--sub)}
+.preview{margin:10px 0 0}.preview img{display:block;max-width:100%;max-height:70vh;margin:0 auto;border-radius:10px;border:1px solid var(--line);background:var(--field)}
+.preview figcaption{display:flex;justify-content:space-between;align-items:center;gap:8px;margin-top:6px;color:var(--sub);font:12.5px ui-monospace,SFMono-Regular,Menlo,monospace}
 .sum{display:grid;grid-template-columns:repeat(auto-fill,minmax(140px,1fr));gap:8px;margin:4px 0 14px}
 .sum div{border:1px solid var(--line);border-radius:12px;padding:8px 10px;background:var(--field);font-size:13px}
 .sum b{display:flex;align-items:center;gap:6px;font-size:14px}
@@ -1183,14 +1320,15 @@ pre.box{white-space:pre-wrap;word-break:break-word;font:12.5px/1.5 ui-monospace,
 <textarea id="block" placeholder="---&#10;source: gemini&#10;project: default&#10;base: (가져온 핸드오프의 updated, 없었으면 none)&#10;---&#10;## 상태&#10;..."></textarea>
 <label class="check"><input id="force" type="checkbox"> base 없이 저장(최신본을 확인하고 합쳤을 때만)</label>
 <div class="btns"><button class="btn" id="save">저장</button></div></section>
-<section class="card"><h2>파일 올리기</h2><p class="lead">ChatGPT·Gemini·Copilot·Grok이 만든 코드·문서를 files/에 저장해요. 핸드오프 '파일' 목록에 경로가 들어가서 다음 AI가 찾아 쓸 수 있어요. 글(텍스트) 파일만, 한 파일 50만 자까지.</p>
+<section class="card"><h2>파일 올리기</h2><p class="lead">ChatGPT·Gemini·Copilot·Grok이 만든 코드·문서·그림을 files/에 저장해요. 핸드오프 '파일' 목록에 경로가 들어가서 다음 AI가 찾아 쓸 수 있어요. 글 파일은 50만 자까지, 그림은 png·jpg·webp·gif 한 장 5MB까지.</p>
 <input type="file" id="upFile" multiple>
 <label class="f"><span>또는 내용 붙여넣기(폰에서 편해요)</span><textarea id="upText" style="min-height:110px" placeholder="AI가 준 코드를 붙여넣으세요. 첫 줄이 '# file: app.py'면 이름을 알아서 채워요."></textarea></label>
 <div class="grid2"><label class="f"><span>저장 이름(파일 하나일 때)</span><input id="upName" autocomplete="off" placeholder="예: app.py 또는 src/app.py"></label>
 <label class="f"><span>한 줄 설명(선택)</span><input id="upNote" maxlength="120" autocomplete="off" placeholder="예: 로그인 화면 코드"></label></div>
 <label class="check"><input id="upLink" type="checkbox" checked> 핸드오프 '파일' 목록에 넣기</label>
 <div class="btns"><button class="btn" id="upSave">파일 저장</button><button class="btn ghost" id="upList">올린 파일 보기</button></div>
-<div class="files" id="upFiles"></div></section>
+<div class="files" id="upFiles"></div>
+<figure class="preview" id="upPrev" hidden><img id="upImg" alt=""><figcaption><span id="upCap"></span><button class="btn ghost" id="upCopyPath" type="button">경로 복사</button></figcaption></figure></section>
 </div>
 
 <div data-page="hist" hidden>
@@ -1390,34 +1528,65 @@ $("save").onclick = async function () {
   if (r.ok) {
     $("block").value = ""; loaded.tasks = false;
     await load(true);
-    var extra = (d.merged ? NL + "그 사이 다른 저장이 있어서 합쳐서 저장했어요." : "") + (d.kept ? NL + "블록에 빠진 다른 AI 할 일 " + d.kept + "개는 그대로 남겨 뒀어요." : "");
+    var extra = (d.merged ? NL + "그 사이 다른 저장이 있어서 합쳐서 저장했어요." : "") + (d.kept ? NL + "블록에 빠진 다른 AI 할 일 " + d.kept + "개는 그대로 남겨 뒀어요." : "") + (d.replaced ? NL + "다른 AI 할 일 " + d.replaced + "개는 고쳐 쓴 것으로 보고 옛 줄을 뺐어요." : "");
     msg("저장했어요. " + fmt(d.updated) + extra + NL + "불러오는 곳: " + (d.page || pageLink()), true);
   } else msg("저장 안 됨 (" + r.status + "): " + (d.error || ""), true);
 };
 
 // ---- 파일 올리기 ----
-var MAX_UP = 500000;
+var MAX_UP = 500000, MAX_IMG = 5 * 1024 * 1024;
+var IMG_EXT = { "image/png": "png", "image/jpeg": "jpg", "image/webp": "webp", "image/gif": "gif" };
 // 첫 줄 주석 "file: app.py"(또는 "파일: ...")에서 이름을 읽는다.
 function nameFromText(t) { var m = /^\s*(?:#|\/\/|--|;|<!--|\/\*|\*)?\s*(?:file|파일|filename)\s*[:：]\s*([^\s*>]+)/i.exec(String(t || "").split(NL)[0] || ""); return m ? m[1] : ""; }
 $("upFile").onchange = function () { var f = $("upFile").files; if (f.length === 1 && !$("upName").value.trim()) $("upName").value = f[0].name; };
 $("upText").addEventListener("input", function () { if (!$("upName").value.trim()) { var n = nameFromText($("upText").value); if (n) $("upName").value = n; } });
-async function readText(file) {
-  if (file.size > MAX_UP * 4) throw new Error(file.name + ": 너무 커요(50만 자까지)");
-  var buf = await file.arrayBuffer();
-  var t;
-  try { t = new TextDecoder("utf-8", { fatal: true }).decode(buf); } catch (e) { throw new Error(file.name + ": 글(텍스트) 파일이 아니에요. 그림·zip은 올릴 수 없어요"); }
-  if (t.indexOf(String.fromCharCode(0)) >= 0) throw new Error(file.name + ": 글(텍스트) 파일이 아니에요");
-  if (t.length > MAX_UP) throw new Error(file.name + ": 너무 커요(50만 자까지)");
-  return t;
+function extOfName(n) { var m = /\.([a-z0-9]+)$/i.exec(n || ""); return m ? m[1].toLowerCase() : ""; }
+function isImgExt(e) { return e === "png" || e === "jpg" || e === "jpeg" || e === "webp" || e === "gif"; }
+// 앞 바이트로 그림 종류(서버와 같은 규칙)
+function sniffImg(b) {
+  function at(i, a) { for (var j = 0; j < a.length; j++) if (b[i + j] !== a[j]) return false; return true; }
+  if (b.length >= 8 && at(0, [137, 80, 78, 71, 13, 10, 26, 10])) return "image/png";
+  if (b.length >= 3 && at(0, [255, 216, 255])) return "image/jpeg";
+  if (b.length >= 6 && at(0, [71, 73, 70, 56]) && (b[4] === 55 || b[4] === 57) && b[5] === 97) return "image/gif";
+  if (b.length >= 12 && at(0, [82, 73, 70, 70]) && at(8, [87, 69, 66, 80])) return "image/webp";
+  return null;
 }
-async function upload(nm, content, overwrite) {
-  var r = await fetch("/file", { method: "POST", headers: hdr(true), body: JSON.stringify({ project: proj(), name: nm, content: content, note: $("upNote").value.trim(), from: "web", link: $("upLink").checked, overwrite: !!overwrite }) });
+function toB64(bytes) { var s = ""; for (var i = 0; i < bytes.length; i += 32768) s += String.fromCharCode.apply(null, bytes.subarray(i, i + 32768)); return btoa(s); }
+function kb(n) { return n >= 1048576 ? (n / 1048576).toFixed(1) + "MB" : Math.max(1, Math.round(n / 1024)) + "KB"; }
+// 파일 하나를 읽어 {name, content, encoding}. 그림이면 base64, 이름 확장자를 실제 종류에 맞춘다(다르면 물어봄).
+async function readUp(file, nm) {
+  var bytes = new Uint8Array(await file.arrayBuffer());
+  var mime = sniffImg(bytes);
+  if (mime) {
+    if (bytes.length > MAX_IMG) throw new Error(nm + ": 그림이 너무 커요(" + kb(bytes.length) + "). 한 장 5MB까지예요");
+    var want = IMG_EXT[mime], e = extOfName(nm);
+    var ok = e === want || (want === "jpg" && e === "jpeg");
+    if (!isImgExt(e)) nm = nm + "." + want;
+    else if (!ok) {
+      var fixed = nm.slice(0, nm.length - e.length) + want;
+      if (!confirm(nm + "은 실제로 " + want.toUpperCase() + " 그림이에요. " + fixed + " 이름으로 올릴까요?")) throw new Error(nm + ": 이름과 그림 종류가 달라서 안 올렸어요");
+      nm = fixed;
+    }
+    return { name: nm, content: toB64(bytes), encoding: "base64", size: bytes.length };
+  }
+  if (isImgExt(extOfName(nm)) || /^image\//.test(file.type || "")) throw new Error(nm + ": 그림은 png·jpg·webp·gif만 올릴 수 있어요(아이폰 HEIC·SVG는 안 돼요)");
+  if (bytes.length > MAX_UP * 4) throw new Error(nm + ": 너무 커요(50만 자까지)");
+  var t;
+  try { t = new TextDecoder("utf-8", { fatal: true }).decode(bytes); } catch (err) { throw new Error(nm + ": 글(텍스트) 파일도, png·jpg·webp·gif 그림도 아니에요. zip 같은 파일은 올릴 수 없어요"); }
+  if (t.indexOf(String.fromCharCode(0)) >= 0) throw new Error(nm + ": 글(텍스트) 파일이 아니에요");
+  if (t.length > MAX_UP) throw new Error(nm + ": 너무 커요(50만 자까지)");
+  return { name: nm, content: t };
+}
+async function upload(job, overwrite) {
+  var body = { project: proj(), name: job.name, content: job.content, note: $("upNote").value.trim(), from: "web", link: $("upLink").checked, overwrite: !!overwrite };
+  if (job.encoding) body.encoding = job.encoding;
+  var r = await fetch("/file", { method: "POST", headers: hdr(true), body: JSON.stringify(body) });
   var d = await r.json().catch(function () { return {}; });
   if (r.status === 409 && !overwrite && /이미 있/.test(d.error || "")) {
-    if (confirm(nm + " 파일이 이미 있어요. 덮어쓸까요?")) return upload(nm, content, true);
+    if (confirm(job.name + " 파일이 이미 있어요. 덮어쓸까요?")) return upload(job, true);
     return { skipped: true };
   }
-  if (!r.ok) throw new Error(nm + ": " + (r.status === 401 ? "키가 맞지 않아요." : d.error || "오류 " + r.status));
+  if (!r.ok) throw new Error(job.name + ": " + (r.status === 401 ? "키가 맞지 않아요." : r.status === 413 && !d.error ? "너무 커요." : d.error || "오류 " + r.status));
   return d;
 }
 $("upSave").onclick = async function () {
@@ -1431,8 +1600,9 @@ $("upSave").onclick = async function () {
   msg("저장하는 중...", true);
   for (var i = 0; i < jobs.length; i++) {
     try {
-      var c = jobs[i].file ? await readText(jobs[i].file) : jobs[i].text;
-      var d = await upload(jobs[i].name, c, false);
+      var job = jobs[i].file ? await readUp(jobs[i].file, jobs[i].name) : { name: jobs[i].name, content: jobs[i].text };
+      if (jobs.length > 1) msg("저장하는 중... (" + (i + 1) + "/" + jobs.length + ") " + job.name, true);
+      var d = await upload(job, false);
       if (!d.skipped) done.push(d);
     } catch (e) { fail.push(e.message); }
   }
@@ -1440,6 +1610,23 @@ $("upSave").onclick = async function () {
   var linked = done.filter(function (d) { return d.linked; }).length;
   msg((done.length ? "저장했어요: " + done.map(function (d) { return d.rel; }).join(", ") + (linked ? NL + "핸드오프 '파일' 목록에 넣었어요. AI가 다음에 가져갈 때 보여요." : NL + "아직 이 프로젝트 핸드오프가 없어 목록에는 안 넣었어요.") : "") + (fail.length ? NL + "안 됨: " + fail.join(NL) : ""), true);
 };
+var prevUrl = "", prevRel = "";
+// 그림 보기: 키는 헤더로 보내고 받은 그림을 이 페이지 안에서만 보여 준다(주소에 키 없음).
+async function showImage(rel) {
+  msg("그림 불러오는 중...");
+  try {
+    var r = await fetch("/raw?path=" + encodeURIComponent(rel), { headers: hdr() });
+    if (!r.ok) { var d = await r.json().catch(function () { return {}; }); throw new Error(d.error || "오류 " + r.status); }
+    var blob = await r.blob();
+    if (prevUrl) URL.revokeObjectURL(prevUrl);
+    prevUrl = URL.createObjectURL(blob); prevRel = rel;
+    $("upImg").src = prevUrl; $("upImg").alt = rel;
+    $("upCap").textContent = rel + " · " + kb(blob.size);
+    $("upPrev").hidden = false; $("upPrev").scrollIntoView({ behavior: "smooth", block: "nearest" });
+    msg("");
+  } catch (e) { msg(rel + ": " + e.message); }
+}
+$("upCopyPath").onclick = function () { if (prevRel) copyText(prevRel, "경로를 복사했어요: " + prevRel); };
 async function listFiles(quiet) {
   if (needKey()) return;
   var box = $("upFiles"); box.textContent = "";
@@ -1449,8 +1636,9 @@ async function listFiles(quiet) {
     if (!items.length) { if (!quiet) msg("아직 올린 파일이 없어요."); return; }
     items.forEach(function (it) {
       var rel = it.path.replace(/^sync\//, "");
-      var b = el("button"); b.appendChild(el("span", null, rel)); b.appendChild(el("small", null, Math.max(1, Math.round((it.size || 0) / 1024)) + "KB · 경로 복사"));
-      b.onclick = function () { copyText(rel, "경로를 복사했어요: " + rel); };
+      var img = isImgExt(extOfName(rel));
+      var b = el("button"); b.appendChild(el("span", null, rel)); b.appendChild(el("small", null, kb(it.size || 0) + (img ? " · 그림 보기" : " · 경로 복사")));
+      b.onclick = img ? function () { showImage(rel); } : function () { copyText(rel, "경로를 복사했어요: " + rel); };
       box.appendChild(b);
     });
   } catch (e) { msg(e.message); }
@@ -1733,7 +1921,7 @@ showTab(location.hash.slice(1) || "home");
 
 
 
-const VERSION = "1.7.0";
+const VERSION = "1.8.0";
 
 const jsonRes = (obj, status = 200) =>
   new Response(JSON.stringify(obj), { status, headers: { "content-type": "application/json; charset=utf-8" } });
@@ -1831,8 +2019,13 @@ const TOOLS = [
   },
   {
     name: "sync_get",
-    description: "sync/ 아래 파일 하나를 읽는다. 핸드오프의 파일 항목 중 지금 필요한 것만 읽는다.",
-    inputSchema: { type: "object", required: ["path"], properties: { path: { type: "string" } } },
+    description:
+      "sync/ 아래 파일 하나를 읽는다. 핸드오프의 파일 항목 중 지금 필요한 것만 읽는다. 그림(.png .jpg .webp .gif)은 짧은 안내만 돌려주고, 그림을 직접 봐야 할 때만 as_image=true(3.5MB까지).",
+    inputSchema: {
+      type: "object",
+      required: ["path"],
+      properties: { path: { type: "string" }, as_image: { type: "boolean", description: "그림 파일을 그림으로 받기(검토할 때만. 토큰을 쓴다)" } },
+    },
   },
   {
     name: "sync_put",
@@ -1860,9 +2053,18 @@ async function callTool(gh, name, a = {}, origin = "") {
       return (await gh.listUnder(a.prefix || "")).map((i) => `${i.type === "dir" ? "d" : "f"} ${i.path}`).join("\n") || "(비어 있음)";
     case "sync_get": {
       const item = await gh.read(normalizePath(a.path));
-      return item ? item.content : "NONE";
+      if (!item) return "NONE";
+      if (!item.binary) return item.content;
+      const note = binaryNote(item);
+      if (a.as_image !== true || !imageMimeOf(item.path)) return note;
+      if (item.size > MCP_IMAGE_MAX) return `${note}\n그림이 커서(${fmtSize(item.size)}) 여기서는 보여 줄 수 없어요(${fmtSize(MCP_IMAGE_MAX)}까지)`;
+      const raw = await gh.readBytes(item.path);
+      const mime = raw && sniffImage(raw.bytes);
+      if (!mime) return `${note}\n그림을 읽지 못했어요`;
+      return { content: [{ type: "text", text: note }, { type: "image", data: bytesToB64(raw.bytes), mimeType: mime }] };
     }
     case "sync_put": {
+      if (imageMimeOf(a.path || "")) throw new SyncError(415, "그림 파일은 sync_put으로 쓸 수 없어요. 사용자가 웹 페이지 저장 탭에서 올립니다");
       const r = await gh.putFile(a.path, a.content, { overwrite: a.overwrite === true });
       return `OK ${r.created ? "created" : "updated"} ${r.path}`;
     }
@@ -1871,6 +2073,11 @@ async function callTool(gh, name, a = {}, origin = "") {
   }
 }
 
+// 그림·zip 같은 파일은 글로 주지 않는다(깨진 글자 대신 한 줄 안내).
+const MCP_IMAGE_MAX = 3_500_000;
+const binaryNote = (item) =>
+  `${imageMimeOf(item.path) ? "그림" : "바이너리"} 파일(${item.mime}, ${fmtSize(item.size || 0)}): ${item.path.replace(/^sync\//, "")}. 글로는 읽을 수 없어요. 사용자는 웹 페이지 저장 탭 '올린 파일 보기'에서 볼 수 있어요.`;
+
 // 자동 합침·되살림을 AI에게 한 줄로 알린다.
 // AI 저장의 source는 AI 다섯 중 하나(web은 웹 페이지의 분담 고치기만 쓴다).
 function aiSource(body) {
@@ -1878,7 +2085,9 @@ function aiSource(body) {
   return body;
 }
 const saveNote = (r) =>
-  (r.merged ? " (그 사이 다른 AI 저장과 자동으로 합침)" : "") + (r.kept ? ` (다른 AI의 안 끝난 할 일 ${r.kept}개는 지우지 않고 남김)` : "");
+  (r.merged ? " (그 사이 다른 AI 저장과 자동으로 합침)" : "") +
+  (r.kept ? ` (다른 AI의 안 끝난 할 일 ${r.kept}개는 지우지 않고 남김)` : "") +
+  (r.replaced ? ` (다른 AI 할 일 ${r.replaced}개는 고쳐 쓴 것으로 보고 옛 줄을 뺌)` : "");
 
 const MCP_VERSIONS = ["2025-11-25", "2025-06-18", "2025-03-26"];
 
@@ -1909,8 +2118,8 @@ async function handleMcp(req, env, origin) {
       return ok({ tools: TOOLS });
     case "tools/call": {
       try {
-        const text = await callTool(store(env), msg.params?.name, msg.params?.arguments, origin);
-        return ok({ content: [{ type: "text", text }] });
+        const out = await callTool(store(env), msg.params?.name, msg.params?.arguments, origin);
+        return ok({ content: typeof out === "string" ? [{ type: "text", text: out }] : out.content });
       } catch (e) {
         const text = e instanceof SyncError ? `오류 ${e.status}: ${e.message}` : "서버 오류";
         return ok({ content: [{ type: "text", text }], isError: true });
@@ -2040,8 +2249,10 @@ async function handle(req, env) {
   }
 
   // 파일 올리기(웹 페이지 저장 탭, 확장의 코드 블록 저장): files/<project>/<name> + 핸드오프 `파일` 목록 한 줄(커밋 하나).
-  // {project, name, content, note, from, overwrite, link}. 이미 있으면 409(사용자가 확인하고 overwrite).
+  // {project, name, content, note, from, overwrite, link, encoding}. 이미 있으면 409(사용자가 확인하고 overwrite).
+  // 그림: encoding "base64", content는 base64(png·jpg·webp·gif, 5MB까지). 이름 확장자와 실제 종류가 같아야 한다.
   if (req.method === "POST" && p === "/file") {
+    if (Number(req.headers.get("content-length") || 0) > 8_000_000) throw new SyncError(413, "요청이 너무 큽니다(그림 한 장 5MB까지)");
     const body = await req.json();
     const r = await gh.saveFile({
       project: body?.project,
@@ -2051,6 +2262,7 @@ async function handle(req, env) {
       by: SOURCES.includes(body?.from) ? body.from : "web",
       overwrite: body?.overwrite === true,
       link: body?.link !== false,
+      encoding: body?.encoding,
     });
     return jsonRes({ ...r, page: pageUrl(url.origin, body?.project) });
   }
@@ -2061,7 +2273,31 @@ async function handle(req, env) {
 
   if (isRead && p === "/item") {
     const item = await gh.read(normalizePath(url.searchParams.get("path")));
-    return item ? jsonRes({ path: item.path, content: item.content }) : jsonRes({ error: "없음" }, 404);
+    if (!item) return jsonRes({ error: "없음" }, 404);
+    if (item.binary) {
+      const img = !!imageMimeOf(item.path);
+      return jsonRes({ path: item.path, content: null, binary: true, mime: item.mime, size: item.size, note: binaryNote(item), ...(img ? { raw: `/raw?path=${encodeURIComponent(item.path)}` } : {}) });
+    }
+    return jsonRes({ path: item.path, content: item.content });
+  }
+
+  // 그림 보기: 바이트 그대로. 키는 주소가 아니라 Authorization 헤더로 받는다(페이지가 fetch로 받아 화면에 그림).
+  // 그림 확장자이고 실제 내용도 그 그림일 때만 준다(같은 주소에서 HTML·SVG를 내보내지 않는다).
+  if (isRead && p === "/raw") {
+    const path = normalizePath(url.searchParams.get("path"));
+    const mime = imageMimeOf(path);
+    if (!mime) throw new SyncError(415, "그림(png·jpg·webp·gif)만 볼 수 있어요");
+    const raw = await gh.readBytes(path);
+    if (!raw) return jsonRes({ error: "없음" }, 404);
+    if (sniffImage(raw.bytes) !== mime) throw new SyncError(415, "이름과 실제 그림 종류가 달라요");
+    return new Response(raw.bytes, {
+      headers: {
+        "content-type": mime,
+        "x-content-type-options": "nosniff",
+        "content-security-policy": "default-src 'none'; sandbox",
+        "cache-control": "private, max-age=300",
+      },
+    });
   }
 
   if (req.method === "PUT" && p === "/item") {

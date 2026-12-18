@@ -27,6 +27,10 @@ import {
   filePathOf,
   assertTextFile,
   linkFile,
+  sniffImage,
+  checkImage,
+  textOverlap,
+  MAX_IMAGE,
 } from "../shared/handoff.mjs";
 import { lineDiff, SHORTCUTS, PAGE_HTML, SW_JS, MANIFEST, fillTemplate, zipStore } from "../server/page.mjs";
 import { TEMPLATES } from "../server/templates.mjs";
@@ -189,6 +193,13 @@ await t("웹 설정: 정리·글로 만들기·떼어내기", () => {
   assert.ok(!JSON.stringify(back).includes("ai-sync 설정"));
 });
 
+function isBin(bytes) {
+  try {
+    return new TextDecoder("utf-8", { fatal: true }).decode(bytes).includes("\u0000");
+  } catch {
+    return true;
+  }
+}
 async function fakeGithub(url, init = {}) {
   const u = new URL(url);
   const method = init.method || "GET";
@@ -205,7 +216,10 @@ async function fakeGithub(url, init = {}) {
       if (input.expectedHeadOid !== head) {
         return gqlRes({ data: null, errors: [{ type: "STALE_DATA", message: `Expected branch to point to "${input.expectedHeadOid}" but it did not.` }] });
       }
-      for (const a of input.fileChanges.additions) files.set(a.path, { content: Buffer.from(a.contents, "base64").toString("utf8") });
+      for (const a of input.fileChanges.additions) {
+        const bytes = Buffer.from(a.contents, "base64");
+        files.set(a.path, { content: bytes.toString("utf8"), bytes, binary: isBin(bytes) });
+      }
       head = `h${++headN}`;
       commits.push({ headline: input.message.headline, paths: input.fileChanges.additions.map((a) => a.path) });
       return gqlRes({ data: { createCommitOnBranch: { commit: { oid: head, url: "x" } } } });
@@ -219,7 +233,8 @@ async function fakeGithub(url, init = {}) {
     if (query.includes("object(expression")) {
       const [oid, ...rest] = variables.expr.split(":");
       const f = oid === head ? files.get(rest.join(":")) : undefined;
-      return gqlRes({ data: { repository: { object: f ? { text: f.content, isTruncated: false, isBinary: false } : null } } });
+      // 실제 GitHub처럼: 바이너리 파일은 text가 null, isBinary true
+      return gqlRes({ data: { repository: { object: f ? (f.binary ? { text: null, isTruncated: false, isBinary: true } : { text: f.content, isTruncated: false, isBinary: false }) : null } } });
     }
     return gqlRes({ data: { repository: { ref: { target: { oid: head } } } } });
   }
@@ -227,7 +242,12 @@ async function fakeGithub(url, init = {}) {
   if (method === "GET") {
     if (files.has(path)) {
       const f = files.get(path);
-      return res({ path, sha: "s", size: f.content.length, content: Buffer.from(f.content).toString("base64") });
+      const bytes = f.bytes || Buffer.from(f.content);
+      const raw = (init.headers?.accept || "").includes("raw");
+      if (raw) return new Response(bytes, { status: 200, headers: { "content-type": "application/octet-stream" } });
+      // 실제 GitHub처럼: 1MB가 넘으면 content를 주지 않고 encoding none
+      if (bytes.length > 1_000_000) return res({ path, sha: "s", size: bytes.length, content: "", encoding: "none" });
+      return res({ path, sha: "s", size: bytes.length, content: bytes.toString("base64"), encoding: "base64" });
     }
     const children = [...files.keys()].filter((k) => k.startsWith(path + "/"));
     if (!children.length) return res({ message: "Not Found" }, 404);
@@ -236,7 +256,7 @@ async function fakeGithub(url, init = {}) {
       [...names].map((n) => ({
         path: `${path}/${n}`,
         type: files.has(`${path}/${n}`) ? "file" : "dir",
-        size: files.get(`${path}/${n}`)?.content.length || 0,
+        size: (files.get(`${path}/${n}`)?.bytes || Buffer.from(files.get(`${path}/${n}`)?.content || "")).length,
       })),
     );
   }
@@ -289,6 +309,68 @@ await t("파일 저장: 경로·내용 검사·목록 줄", () => {
   assert.deepEqual(linkFile(["files/p/a.py: 옛 설명", "README.md: 설명"], "files/p/a.py", "새 설명"), ["files/p/a.py: 새 설명", "README.md: 설명"]);
   assert.equal(linkFile(l1, "files/p/a.py", "첫 버전"), l1, "같으면 그대로(커밋 안 함)");
   assert.deepEqual(linkFile([], "files/p/b.txt", ""), ["files/p/b.txt: 올린 파일"]);
+});
+
+
+// ---------- 그림 파일 ----------
+const PNG1 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+const JPG = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0, 0x10, 0x4a, 0x46, 0x49, 0x46, 0, 1, 2, 3, 4, 0xff, 0xd9]).toString("base64");
+const WEBP = Buffer.concat([Buffer.from("RIFF"), Buffer.from([20, 0, 0, 0]), Buffer.from("WEBPVP8 "), Buffer.alloc(12, 7)]).toString("base64");
+const GIF = Buffer.concat([Buffer.from("GIF89a"), Buffer.alloc(10, 1)]).toString("base64");
+await t("그림: 종류 알아내기·검사", () => {
+  assert.equal(sniffImage(Buffer.from(PNG1, "base64")), "image/png");
+  assert.equal(sniffImage(Buffer.from(JPG, "base64")), "image/jpeg");
+  assert.equal(sniffImage(Buffer.from(WEBP, "base64")), "image/webp");
+  assert.equal(sniffImage(Buffer.from(GIF, "base64")), "image/gif");
+  assert.equal(sniffImage(Buffer.from("<svg xmlns=")), null);
+  assert.equal(sniffImage(Buffer.from("PK\u0003\u0004zipzip")), null);
+  const ok = checkImage("cut1.png", "data:image/png;base64," + PNG1.slice(0, 40) + "\n" + PNG1.slice(40));
+  assert.equal(ok.mime, "image/png");
+  assert.equal(ok.size, Buffer.from(PNG1, "base64").length);
+  assert.equal(checkImage("a.jpeg", JPG).mime, "image/jpeg");
+  assert.equal(checkImage("a.JPG", JPG).mime, "image/jpeg");
+  assert.throws(() => checkImage("cut1.png", JPG), (e) => e.status === 415 && /JPG.*\.jpg/.test(e.message), "이름과 종류가 다르면 맞는 확장자를 알려 준다");
+  assert.throws(() => checkImage("cut1", PNG1), (e) => e.status === 415);
+  assert.throws(() => checkImage("a.svg", PNG1), (e) => e.status === 415);
+  assert.throws(() => checkImage("a.png", Buffer.from("hello world!").toString("base64")), (e) => e.status === 415);
+  assert.throws(() => checkImage("a.png", "!!!notbase64"), (e) => e.status === 400);
+  assert.throws(() => checkImage("a.png", ""), (e) => e.status === 400);
+  const big = Buffer.alloc(MAX_IMAGE + 1);
+  Buffer.from(PNG1, "base64").copy(big);
+  assert.throws(() => checkImage("a.png", big.toString("base64")), (e) => e.status === 413);
+});
+
+await t("분담: 남의 할 일을 고쳐 쓰면 옛 줄은 빠지고, 그냥 빠뜨리면 되살린다", () => {
+  const old = "[ ] copilot: 5컷을 넘겨 보는 웹툰 HTML 한 파일로 만들기 (files/webtoon-relay/cut1~5.png 그림 위에 말풍선·효과음), files/에 저장";
+  const nu = "[ ] copilot: 5컷을 넘겨 보는 웹툰 HTML 한 파일로 만들기 (files/webtoon-relay/cut1~5.png 그림 위에 말풍선·효과음, 그림 없으면 이모지·CSS 장면), files/에 저장";
+  const cur = { tasks: ["[x] gemini: 2컷", old] };
+  // 실제로 겪은 일: claude가 copilot 줄을 고쳐 쓰면 두 줄이 남았다
+  let r = keepOthersTasks(cur, { source: "claude", tasks: ["[x] gemini: 2컷", nu] });
+  assert.deepEqual(r.body.tasks, ["[x] gemini: 2컷", nu]);
+  assert.equal(r.kept, 0);
+  assert.equal(r.replaced, 1);
+  // 덧붙이기만 한 고쳐 쓰기, 완료 표시와 함께 고쳐 쓰기도 같은 할 일
+  r = keepOthersTasks({ tasks: ["[ ] gpt: HTML 페이지 만들기"] }, { source: "claude", tasks: ["[x] gpt: 그림 위에 HTML 페이지 만들기 → files/p/a.html"] });
+  assert.equal(r.body.tasks.length, 1);
+  // 그냥 빠뜨림 → 되살림(예전 그대로)
+  r = keepOthersTasks(cur, { source: "claude", tasks: ["[x] gemini: 2컷"] });
+  assert.deepEqual(r.body.tasks, ["[x] gemini: 2컷", old]);
+  assert.equal(r.kept, 1);
+  // 같은 담당의 전혀 다른 새 할 일은 고쳐 쓰기가 아니다 → 옛 줄도 남긴다
+  r = keepOthersTasks(cur, { source: "claude", tasks: ["[x] gemini: 2컷", "[ ] copilot: README 영어로 번역"] });
+  assert.equal(r.body.tasks.length, 3);
+  assert.equal(r.replaced, 0);
+  // 담당이 다른 새 줄은 짝이 아니다
+  r = keepOthersTasks(cur, { source: "claude", tasks: ["[x] gemini: 2컷", nu.replace("copilot", "gpt")] });
+  assert.equal(r.body.tasks.length, 3);
+  // 이미 최신본에 있던 줄(다른 AI가 쓴 줄)은 짝으로 쓰지 않는다: 남이 쓴 비슷한 줄 때문에 지워지지 않게
+  r = keepOthersTasks({ tasks: [old, "[ ] copilot: 웹툰 HTML 한 파일로 만들기 검토"] }, { source: "claude", tasks: ["[ ] copilot: 웹툰 HTML 한 파일로 만들기 검토"] });
+  assert.equal(r.body.tasks.length, 2);
+  // 옛 줄 둘 중 하나만 고쳐 썼으면 하나만 바뀐다(새 줄 하나는 옛 줄 하나만)
+  r = keepOthersTasks({ tasks: ["[ ] grok: 4컷 밈 찾기", "[ ] grok: 4컷 밈 찾기 2차"] }, { source: "gpt", tasks: ["[ ] grok: 4컷 밈 찾기 (요즘 것)"] });
+  assert.equal(r.body.tasks.length, 2);
+  assert.equal(r.replaced, 1);
+  assert.ok(textOverlap("HTML 페이지 만들기", "README 번역") < 0.5);
 });
 
 // 원본(worker.js)과 대시보드용 묶음(worker.bundle.js)을 똑같이 시험한다.
@@ -600,6 +682,93 @@ for (const [label, impl] of [["원본", workerSrc], ["묶음", workerBundle]]) {
     assert.ok(!files.has("sync/files/fx/k.txt") && !files.has("sync/files/fx/r.txt"));
   });
 
+
+  await t(`Worker(${label}): 그림 올리기·보기(/file base64, /item, /raw, 커넥터)`, async () => {
+    const h = await call("POST", "/handoff", { source: "gpt", project: "img", summary: "웹툰", files: ["files/img/cut2.png (저장 전)"], base_updated: "none" });
+    assert.equal(h.status, 200);
+    const n = commits.length;
+    const r = await call("POST", "/file", { project: "img", name: "cut2.png", content: PNG1, encoding: "base64", note: "2컷 그림" });
+    assert.equal(r.status, 200, JSON.stringify(r.data));
+    assert.equal(r.data.image, true);
+    assert.equal(r.data.mime, "image/png");
+    assert.equal(commits.length, n + 1, "그림 + 핸드오프 목록이 커밋 하나");
+    assert.deepEqual(files.get("sync/files/img/cut2.png").bytes, Buffer.from(PNG1, "base64"), "바이트 그대로 저장");
+    const md = (await call("GET", "/latest?project=img&format=md&raw=1")).data;
+    assert.match(md, /## 파일\n- files\/img\/cut2\.png: 2컷 그림\n/, "'(저장 전)' 줄이 경로 줄로 바뀐다");
+    assert.equal(md.match(/cut2\.png/g).length, 1);
+    // 설명 없이 올리면 그림이라는 것과 크기
+    const g = await call("POST", "/file", { project: "img", name: "pose.webp", content: WEBP, encoding: "base64" });
+    assert.equal(g.status, 200, JSON.stringify(g.data));
+    assert.match(g.data.note, /웹에서 올린 그림 WEBP 1KB/);
+    // 이미 있는 그림: 409, overwrite면 덮어쓰기(바이너리 파일이 있어도 존재 확인이 깨지지 않는다)
+    assert.equal((await call("POST", "/file", { project: "img", name: "cut2.png", content: PNG1, encoding: "base64" })).status, 409);
+    const ow = await call("POST", "/file", { project: "img", name: "cut2.png", content: PNG1, encoding: "base64", overwrite: true });
+    assert.equal(ow.status, 200, JSON.stringify(ow.data));
+    assert.equal(ow.data.created, false);
+    // 막는 것: 이름과 종류가 다름, 글을 그림 이름으로, 깨진 base64, 읽기 키
+    assert.equal((await call("POST", "/file", { project: "img", name: "cut3.png", content: JPG, encoding: "base64" })).status, 415);
+    assert.equal((await call("POST", "/file", { project: "img", name: "cut3.png", content: "글입니다" })).status, 415);
+    assert.equal((await call("POST", "/file", { project: "img", name: "cut3.png", content: "%%%", encoding: "base64" })).status, 400);
+    assert.equal((await call("POST", "/file", { project: "img", name: "cut3.png", content: PNG1, encoding: "zip" })).status, 400);
+    assert.equal((await call("POST", "/file", { project: "img", name: "cut3.png", content: PNG1, encoding: "base64" }, "r")).status, 403);
+    assert.ok(!files.has("sync/files/img/cut3.png"));
+    // 그림에는 비밀 검사를 하지 않는다(바이트 안의 우연한 글자로 막히지 않게)
+    const tok = Buffer.concat([Buffer.from(PNG1, "base64"), Buffer.from("ghp_" + "a".repeat(36))]).toString("base64");
+    assert.equal((await call("POST", "/file", { project: "img", name: "odd.png", content: tok, encoding: "base64", note: "x" })).status, 200);
+    // /item: 깨진 글자 대신 안내, 키 없는 /raw 경로
+    const it = await call("GET", "/item?path=" + encodeURIComponent("files/img/cut2.png"), null, "r");
+    assert.equal(it.status, 200);
+    assert.equal(it.data.binary, true);
+    assert.equal(it.data.content, null);
+    assert.equal(it.data.mime, "image/png");
+    assert.match(it.data.note, /그림 파일/);
+    assert.equal(it.data.raw, "/raw?path=" + encodeURIComponent("sync/files/img/cut2.png"));
+    // /raw: 읽기 키로 바이트 그대로, 키 없으면 401, 그림 아닌 이름은 415
+    assert.equal((await call("GET", it.data.raw, null, "bad")).status, 401);
+    const raw = await fetch(W + it.data.raw, { headers: { authorization: "Bearer r" } });
+    assert.equal(raw.status, 200);
+    assert.equal(raw.headers.get("content-type"), "image/png");
+    assert.equal(raw.headers.get("x-content-type-options"), "nosniff");
+    assert.deepEqual(Buffer.from(await raw.arrayBuffer()), Buffer.from(PNG1, "base64"));
+    assert.equal((await call("GET", "/raw?path=files/fx/a.py", null, "r")).status, 415);
+    assert.equal((await call("GET", "/raw?path=files/img/none.png", null, "r")).status, 404);
+    // 큰 글 파일(1MB 넘음)도 /item으로 제대로 읽힌다(GitHub가 내용을 따로 주는 경우)
+    const longKo = "가나다라마바사".repeat(60000);
+    assert.equal((await call("POST", "/file", { project: "img", name: "long.md", content: longKo })).status, 200);
+    assert.equal((await call("GET", "/item?path=files/img/long.md")).data.content, longKo);
+    // 커넥터: sync_get은 짧은 안내, as_image면 그림, sync_put은 그림 이름을 막는다
+    const rpc = (method, params) => fetch(W + "/mcp/m", { method: "POST", body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }) }).then((x) => x.json());
+    const tools = (await rpc("tools/list", {})).result.tools;
+    assert.equal(tools.find((x) => x.name === "sync_get").inputSchema.properties.as_image.type, "boolean");
+    const note = await rpc("tools/call", { name: "sync_get", arguments: { path: "files/img/cut2.png" } });
+    assert.equal(note.result.content.length, 1);
+    assert.match(note.result.content[0].text, /^그림 파일\(image\/png, 1KB\): files\/img\/cut2\.png/);
+    const pic = await rpc("tools/call", { name: "sync_get", arguments: { path: "files/img/cut2.png", as_image: true } });
+    assert.equal(pic.result.content[1].type, "image");
+    assert.equal(pic.result.content[1].mimeType, "image/png");
+    assert.equal(pic.result.content[1].data, PNG1);
+    const put = await rpc("tools/call", { name: "sync_put", arguments: { path: "files/img/x.png", content: "a" } });
+    assert.equal(put.result.isError, true);
+    assert.equal((await call("PUT", "/item", { path: "files/img/x.png", content: "a" })).status, 415);
+    // 글 파일 sync_get은 그대로
+    assert.equal((await rpc("tools/call", { name: "sync_get", arguments: { path: "files/fx/a.py" } })).result.content[0].text, "print(1)\n");
+  });
+
+  await t(`Worker(${label}): 남의 할 일 고쳐 쓰기는 두 줄로 남지 않는다`, async () => {
+    const a = await call("POST", "/handoff", { source: "gpt", project: "rw", summary: "s", tasks: ["[ ] copilot: HTML 페이지 만들기", "[ ] gemini: 자료 찾기"], base_updated: "none" });
+    const b = await call("POST", "/handoff", { source: "claude", project: "rw", summary: "s", tasks: ["[ ] copilot: 그림 위에 HTML 페이지 만들기"], base_updated: a.data.updated });
+    assert.equal(b.status, 200, JSON.stringify(b.data));
+    assert.equal(b.data.replaced, 1);
+    assert.equal(b.data.kept, 1, "그냥 빠진 gemini 줄은 되살린다");
+    const tasks = (await call("GET", "/tasks?project=rw")).data.tasks.map((x) => x.text);
+    assert.deepEqual(tasks, ["그림 위에 HTML 페이지 만들기", "자료 찾기"]);
+    // 커넥터 응답에 한 줄 안내
+    const rpc = (method, params) => fetch(W + "/mcp/m", { method: "POST", body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }) }).then((x) => x.json());
+    const r = await rpc("tools/call", { name: "sync_push", arguments: { project: "rw", base_updated: b.data.updated, summary: "s", tasks: ["[ ] copilot: 그림 위에 HTML 페이지 한 파일로 만들기", "[ ] gemini: 자료 찾기"] } });
+    assert.match(r.result.content[0].text, /고쳐 쓴 것으로 보고 옛 줄을 뺌/);
+    assert.equal((await call("GET", "/tasks?project=rw")).data.tasks.length, 2);
+  });
+
   await t(`Worker(${label}): 커넥터 sync_push에 안 된 것(failed)`, async () => {
     const rpc = (method, params) => fetch(W + "/mcp/m", { method: "POST", body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }) }).then((r) => r.json());
     const tools = await rpc("tools/list", {});
@@ -904,7 +1073,7 @@ await t("확장: Worker와 주고받기(가져오기·저장·충돌)", async ()
   assert.equal(ext.normalizeUrl("ai-sync.me.workers.dev/x"), "https://ai-sync.me.workers.dev");
   assert.throws(() => ext.normalizeUrl("http://ai-sync.me.workers.dev"), /https/);
   const s = { url: W, key: "k", project: "extp" };
-  assert.deepEqual(await ext.checkHealth(s), { ok: true, version: "1.7.0" });
+  assert.deepEqual(await ext.checkHealth(s), { ok: true, version: "1.8.0" });
   const none = await ext.fetchLatest(s);
   assert.equal(none.none, true);
   assert.match(ext.insertTextFor(none), /base: none/);
@@ -997,6 +1166,8 @@ await t("지침 만들기: 스킬 zip", () => {
 });
 
 await t("웹 페이지: 탭과 분담·설정·지침 화면", () => {
+  for (const id of ['id="upPrev"', 'id="upImg"', 'id="upCopyPath"', '"/raw?path="'] ) assert.ok(PAGE_HTML.includes(id), id);
+  assert.ok(!/\/raw\?[^"]*key=/.test(PAGE_HTML), "그림 주소에 키를 넣지 않는다");
   for (const id of ['id="upFile"', 'id="upText"', 'id="upName"', 'id="upNote"', 'id="upLink"', 'id="upSave"', 'id="failBox"']) assert.ok(PAGE_HTML.includes(id), id);
   for (const id of ['data-tab="tasks"', 'data-tab="settings"', 'data-tab="guide"', 'id="taskList"', 'id="adds"', 'id="cps"', 'id="roles"', 'id="guideSeg"']) assert.ok(PAGE_HTML.includes(id), id);
   assert.ok(!/<script src=|<link rel="stylesheet"|https:\/\/cdn/.test(PAGE_HTML), "외부 파일 없음");

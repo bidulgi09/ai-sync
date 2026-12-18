@@ -30,13 +30,16 @@ import {
   CHECKPOINTS,
   taskBoard,
   applyTaskOp,
+  imageMimeOf,
+  sniffImage,
+  fmtSize,
 } from "../shared/handoff.mjs";
-import { createGithub } from "../shared/github.mjs";
+import { createGithub, bytesToB64 } from "../shared/github.mjs";
 import { PAGE_HTML, MANIFEST, SW_JS } from "./page.mjs";
 import { ICONS } from "./icons.mjs";
 import { TEMPLATES } from "./templates.mjs";
 
-const VERSION = "1.7.0";
+const VERSION = "1.8.0";
 
 const jsonRes = (obj, status = 200) =>
   new Response(JSON.stringify(obj), { status, headers: { "content-type": "application/json; charset=utf-8" } });
@@ -134,8 +137,13 @@ const TOOLS = [
   },
   {
     name: "sync_get",
-    description: "sync/ 아래 파일 하나를 읽는다. 핸드오프의 파일 항목 중 지금 필요한 것만 읽는다.",
-    inputSchema: { type: "object", required: ["path"], properties: { path: { type: "string" } } },
+    description:
+      "sync/ 아래 파일 하나를 읽는다. 핸드오프의 파일 항목 중 지금 필요한 것만 읽는다. 그림(.png .jpg .webp .gif)은 짧은 안내만 돌려주고, 그림을 직접 봐야 할 때만 as_image=true(3.5MB까지).",
+    inputSchema: {
+      type: "object",
+      required: ["path"],
+      properties: { path: { type: "string" }, as_image: { type: "boolean", description: "그림 파일을 그림으로 받기(검토할 때만. 토큰을 쓴다)" } },
+    },
   },
   {
     name: "sync_put",
@@ -163,9 +171,18 @@ async function callTool(gh, name, a = {}, origin = "") {
       return (await gh.listUnder(a.prefix || "")).map((i) => `${i.type === "dir" ? "d" : "f"} ${i.path}`).join("\n") || "(비어 있음)";
     case "sync_get": {
       const item = await gh.read(normalizePath(a.path));
-      return item ? item.content : "NONE";
+      if (!item) return "NONE";
+      if (!item.binary) return item.content;
+      const note = binaryNote(item);
+      if (a.as_image !== true || !imageMimeOf(item.path)) return note;
+      if (item.size > MCP_IMAGE_MAX) return `${note}\n그림이 커서(${fmtSize(item.size)}) 여기서는 보여 줄 수 없어요(${fmtSize(MCP_IMAGE_MAX)}까지)`;
+      const raw = await gh.readBytes(item.path);
+      const mime = raw && sniffImage(raw.bytes);
+      if (!mime) return `${note}\n그림을 읽지 못했어요`;
+      return { content: [{ type: "text", text: note }, { type: "image", data: bytesToB64(raw.bytes), mimeType: mime }] };
     }
     case "sync_put": {
+      if (imageMimeOf(a.path || "")) throw new SyncError(415, "그림 파일은 sync_put으로 쓸 수 없어요. 사용자가 웹 페이지 저장 탭에서 올립니다");
       const r = await gh.putFile(a.path, a.content, { overwrite: a.overwrite === true });
       return `OK ${r.created ? "created" : "updated"} ${r.path}`;
     }
@@ -174,6 +191,11 @@ async function callTool(gh, name, a = {}, origin = "") {
   }
 }
 
+// 그림·zip 같은 파일은 글로 주지 않는다(깨진 글자 대신 한 줄 안내).
+const MCP_IMAGE_MAX = 3_500_000;
+const binaryNote = (item) =>
+  `${imageMimeOf(item.path) ? "그림" : "바이너리"} 파일(${item.mime}, ${fmtSize(item.size || 0)}): ${item.path.replace(/^sync\//, "")}. 글로는 읽을 수 없어요. 사용자는 웹 페이지 저장 탭 '올린 파일 보기'에서 볼 수 있어요.`;
+
 // 자동 합침·되살림을 AI에게 한 줄로 알린다.
 // AI 저장의 source는 AI 다섯 중 하나(web은 웹 페이지의 분담 고치기만 쓴다).
 function aiSource(body) {
@@ -181,7 +203,9 @@ function aiSource(body) {
   return body;
 }
 const saveNote = (r) =>
-  (r.merged ? " (그 사이 다른 AI 저장과 자동으로 합침)" : "") + (r.kept ? ` (다른 AI의 안 끝난 할 일 ${r.kept}개는 지우지 않고 남김)` : "");
+  (r.merged ? " (그 사이 다른 AI 저장과 자동으로 합침)" : "") +
+  (r.kept ? ` (다른 AI의 안 끝난 할 일 ${r.kept}개는 지우지 않고 남김)` : "") +
+  (r.replaced ? ` (다른 AI 할 일 ${r.replaced}개는 고쳐 쓴 것으로 보고 옛 줄을 뺌)` : "");
 
 const MCP_VERSIONS = ["2025-11-25", "2025-06-18", "2025-03-26"];
 
@@ -212,8 +236,8 @@ async function handleMcp(req, env, origin) {
       return ok({ tools: TOOLS });
     case "tools/call": {
       try {
-        const text = await callTool(store(env), msg.params?.name, msg.params?.arguments, origin);
-        return ok({ content: [{ type: "text", text }] });
+        const out = await callTool(store(env), msg.params?.name, msg.params?.arguments, origin);
+        return ok({ content: typeof out === "string" ? [{ type: "text", text: out }] : out.content });
       } catch (e) {
         const text = e instanceof SyncError ? `오류 ${e.status}: ${e.message}` : "서버 오류";
         return ok({ content: [{ type: "text", text }], isError: true });
@@ -343,8 +367,10 @@ async function handle(req, env) {
   }
 
   // 파일 올리기(웹 페이지 저장 탭, 확장의 코드 블록 저장): files/<project>/<name> + 핸드오프 `파일` 목록 한 줄(커밋 하나).
-  // {project, name, content, note, from, overwrite, link}. 이미 있으면 409(사용자가 확인하고 overwrite).
+  // {project, name, content, note, from, overwrite, link, encoding}. 이미 있으면 409(사용자가 확인하고 overwrite).
+  // 그림: encoding "base64", content는 base64(png·jpg·webp·gif, 5MB까지). 이름 확장자와 실제 종류가 같아야 한다.
   if (req.method === "POST" && p === "/file") {
+    if (Number(req.headers.get("content-length") || 0) > 8_000_000) throw new SyncError(413, "요청이 너무 큽니다(그림 한 장 5MB까지)");
     const body = await req.json();
     const r = await gh.saveFile({
       project: body?.project,
@@ -354,6 +380,7 @@ async function handle(req, env) {
       by: SOURCES.includes(body?.from) ? body.from : "web",
       overwrite: body?.overwrite === true,
       link: body?.link !== false,
+      encoding: body?.encoding,
     });
     return jsonRes({ ...r, page: pageUrl(url.origin, body?.project) });
   }
@@ -364,7 +391,31 @@ async function handle(req, env) {
 
   if (isRead && p === "/item") {
     const item = await gh.read(normalizePath(url.searchParams.get("path")));
-    return item ? jsonRes({ path: item.path, content: item.content }) : jsonRes({ error: "없음" }, 404);
+    if (!item) return jsonRes({ error: "없음" }, 404);
+    if (item.binary) {
+      const img = !!imageMimeOf(item.path);
+      return jsonRes({ path: item.path, content: null, binary: true, mime: item.mime, size: item.size, note: binaryNote(item), ...(img ? { raw: `/raw?path=${encodeURIComponent(item.path)}` } : {}) });
+    }
+    return jsonRes({ path: item.path, content: item.content });
+  }
+
+  // 그림 보기: 바이트 그대로. 키는 주소가 아니라 Authorization 헤더로 받는다(페이지가 fetch로 받아 화면에 그림).
+  // 그림 확장자이고 실제 내용도 그 그림일 때만 준다(같은 주소에서 HTML·SVG를 내보내지 않는다).
+  if (isRead && p === "/raw") {
+    const path = normalizePath(url.searchParams.get("path"));
+    const mime = imageMimeOf(path);
+    if (!mime) throw new SyncError(415, "그림(png·jpg·webp·gif)만 볼 수 있어요");
+    const raw = await gh.readBytes(path);
+    if (!raw) return jsonRes({ error: "없음" }, 404);
+    if (sniffImage(raw.bytes) !== mime) throw new SyncError(415, "이름과 실제 그림 종류가 달라요");
+    return new Response(raw.bytes, {
+      headers: {
+        "content-type": mime,
+        "x-content-type-options": "nosniff",
+        "content-security-policy": "default-src 'none'; sandbox",
+        "cache-control": "private, max-age=300",
+      },
+    });
   }
 
   if (req.method === "PUT" && p === "/item") {

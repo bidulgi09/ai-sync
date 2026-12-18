@@ -110,14 +110,18 @@ paths:
           schema: { type: string }
       responses:
         "200":
-          description: 파일 내용
+          description: 파일 내용. 그림 같은 바이너리 파일은 content가 null이고 binary=true, note에 한 줄 안내
           content:
             application/json:
               schema:
                 type: object
                 properties:
                   path: { type: string }
-                  content: { type: string }
+                  content: { type: string, nullable: true }
+                  binary: { type: boolean }
+                  mime: { type: string }
+                  size: { type: integer }
+                  note: { type: string }
     put:
       operationId: writeItem
       summary: 공유 저장소에 파일을 쓴다 (코드, 문서, 메모 등). 이미 있으면 overwrite=true 필요
